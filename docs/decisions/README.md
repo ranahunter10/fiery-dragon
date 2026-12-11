@@ -39,6 +39,7 @@ To write a new one:
 | [0030](0030-adaptive-drain-poll.md) | The drain's timer adapts: 10 ms after work, doubling to 200 ms when idle; the writer sleeps until its next deadline (supersedes ADR-0020 rule 2's 10 ms timer) | accepted (under STATE decisions 22a, 29) | 2026-11-12 |
 | [0031](0031-graph-images-by-time-and-leader-names.md) | The graph keeps every program a process ran (`proc_image`), each edge names the program at its time by ASOF JOIN, and a process's name comes from its leader (extends ADR-0028 rule 2) | accepted (under STATE decision 36) | 2026-11-12 |
 | [0032](0032-socket-joined-by-the-kernels-cookie.md) | A socket's file object joins its NET records by the cookie the kernel stores in the sock, carried once in FILE v2 (supersedes ADR-0015 rule 10's mechanism) | proposed | 2026-11-14 |
+| [0051](0051-flow-ring-of-its-own.md) | FLOW records on a ring of their own, drained last and never into the drain's last free batches (supersedes ADR-0006 rule 2 in part; the design review's F-01) | accepted 2026-11-15 (decision 134; Dragon's draft) | — |
 
 ## Planned (from capture blueprint v1, §8.3)
 
