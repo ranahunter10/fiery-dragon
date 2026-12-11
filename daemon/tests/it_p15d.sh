@@ -417,9 +417,9 @@ print(k(1, 12345), k(2, 12345), k(2, 7, g.FF_VECTORED), k(1, 7, g.FF_VECTORED), 
       sum(1 for r in fl if r.f['kind'] == 3 and r.f['fflags'] & g.FF_PEEK), k(2, 321),
       sum(1 for r in files if r.f['seen'] == 3), sum(1 for r in files if r.f['seen'] == 5),
       sum(1 for r in fl if r.f['first_ts'] > r.f['last_ts']), sum(1 for r in fl if r.f['fflags'] & g.FF_START_UNKNOWN),
-      st['v_owned_by_sock'], st['flow_invalid'], st['flow_lost'], st['file_lost'], st['flow_missed'], joined, len(nets))" \
+      st['v_owned_by_sock'], st['flow_invalid'], st['flow_lost'], st['file_lost'], st['flow_missed'], st['v_release_none'], joined, len(nets))" \
       "$(ls -d "$T"/c13/*/ | head -1)" "${wl:-0}")
-    read -r rd12 wr12 wv7 rv7 pw99 pr99 snd321 snd222 rcvb peek wr321 f_io f_net rev unk own inv flost filost miss joined nnet <<<"$c13"
+    read -r rd12 wr12 wv7 rv7 pw99 pr99 snd321 snd222 rcvb peek wr321 f_io f_net rev unk own inv flost filost miss relnone joined nnet <<<"$c13"
     echo "  workload pid ${wl:-?}: READ/WRITE 12345 $rd12/$wr12, readv/writev 7 $rv7/$wv7, pipe 3331 $pr99/$pw99; SEND 321 $snd321, 222 $snd222; RECV bytes $rcvb, PEEK $peek; FILE seen io $f_io, net $f_net; vfs on a socket $own"
     check "[ $rc -eq 0 ] && [ $irc -eq 0 ] && grep -q 'END: exit 0, state 0, invariant 1' $T/c13.txt" "--flow: exit 0, WAL valid in both readers, RUNNING, books B1-B5 closed (rc $rc)"
     check "[ -n \"${wl:-}\" ] && [ \"$rd12\" = 1 ] && [ \"$wr12\" = 1 ]" "the 12345-byte write and read are one WRITE and one READ"
@@ -432,6 +432,7 @@ print(k(1, 12345), k(2, 12345), k(2, 7, g.FF_VECTORED), k(1, 7, g.FF_VECTORED), 
     check "[ \"${nnet:-0}\" = 2 ] && [ \"${joined:-0}\" = 2 ]" "both TCP ends' FILE carry the cookie of their CONNECT and ACCEPT (ADR-0032; $joined of 2, NET cookies $nnet)"
     check "[ \"$rev\" = 0 ] && [ \"$unk\" = 0 ]" "every FLOW starts before it ends, and no start time was lost"
     check "[ \"$inv\" = 0 ] && [ \"$flost\" = 0 ] && [ \"$filost\" = 0 ] && [ \"$miss\" = 0 ]" "FLOW_STATS: none refused, none lost to the ring, no kernel skips"
+    check "[ \"$relnone\" = 0 ]" "FLOW_STATS: every return found its call in its task's count (v_release_none ${relnone:-?})"
     st13=$(PYTHONPATH=python "$PY" -c "
 import sys; from pathlib import Path; from p15 import wal
 print(wal.read_run(Path(sys.argv[1])).segments[0].meta.get('selftest.result', ''))" "$(ls -d "$T"/c13/*/ | head -1)")
@@ -485,6 +486,46 @@ print(*out, st['file_lost'], st['flow_lost'], st['flow_invalid'])" "$(ls -d "$T"
     check "[ \"${filost:-0}\" -ge 4 ] && [ \"$flost\" = 0 ] && [ \"$inv\" = 0 ]" "FLOW_STATS: the four planted losses (and others') counted as file_lost, no FLOW lost, none refused"
 else
     echo "  SKIP (file identity not loadable here; CI and the VM run it)"
+fi
+
+echo "case 15: no grace period at the end (--test-barrier-fail): the run says its end counts are not exact [t+${SECONDS}s]"
+"$B/p15d" --wal-dir "$T/c15" $NET --duration 1 --test-barrier-fail 1 2>"$T/c15.err"; rc=$?
+RUN=$T/c15; inspect >"$T/c15.txt" 2>&1; irc=$?
+check "[ $rc -eq 3 ] && [ $irc -eq 0 ]" "exit 3 (DEGRADED), WAL valid (p15d $rc, inspect $irc)"
+check "grep -q 'END: exit 3, state 1, invariant 1' $T/c15.txt && grep -q 'the end counts are not exact' $T/c15.txt" "END: DEGRADED, the books still close, the reason says the end counts are not exact"
+check "grep -q 'code=barrier' $T/c15.err" "  ... and the log has the barrier's error, never a silent wait"
+
+echo "case 16: --flow with three calls held open across the detach: a read, a write and a readv (p15_flow.h) [t+${SECONDS}s]"
+if [ "$NET_OK" = 1 ]; then
+    held() {   # held NAME MODE [p15d options]: one run with the holder; MODE released feeds the read in the pause
+        local name=$1 mode=$2; shift 2
+        rm -f "$T/c16-hold.json"
+        "$B/p15d" --wal-dir "$T/$name" --flow --duration 4 --stats-ms 200 "$@" 2>"$T/$name.err" &
+        pid=$!
+        hpid=
+        if started "$T/$name.err"; then
+            "$PY" daemon/tests/it_flow_open.py hold "$T" & hpid=$!
+            for _ in $(seq 100); do [ -s "$T/c16-hold.json" ] && break; sleep 0.1; done
+            if [ "$mode" = released ]; then
+                for _ in $(seq 200); do grep -q 'code=test_pause phase=flow_cut' "$T/$name.err" 2>/dev/null && break; sleep 0.05; done
+                kill -USR1 "$hpid"
+            fi
+        fi
+        wait $pid; rc=$?
+        [ -n "$hpid" ] && kill -TERM "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null
+        RUN=$T/$name; inspect >"$T/$name.txt"; irc=$?
+        check "[ $rc -eq 0 ] && [ $irc -eq 0 ] && [ -s $T/c16-hold.json ]" "exit 0, WAL valid, the holder ran (p15d $rc, inspect $irc)"
+        check "grep -q 'END: exit 0, state 0, invariant 1' $T/$name.txt" "END: exit 0, RUNNING, the books close with calls open at the detach"
+        while IFS= read -r line; do
+            case "$line" in ok\ *) ok "${line#ok }";; FAIL\ *) bad "${line#FAIL }";; *) bad "unexpected checker output: $line";; esac
+        done < <(PYTHONPATH=python "$PY" daemon/tests/it_flow_open.py check "$(ls -d "$T/$name"/*/ | head -1)" "$T" "$mode" 2>&1)
+        [ $fail -eq 0 ] || grep -E "code=(end|barrier|fail)" "$T/$name.err" | tail -3
+    }
+    held c16 held
+    echo "case 17: --flow with the held read released between the count and the detach (--test-flow-cut-pause-ms) [t+${SECONDS}s]"
+    held c17 released --test-flow-cut-pause-ms 1500
+else
+    echo "  SKIP (the flow programs are not loadable here; CI and the VM run cases 16 and 17)"
 fi
 
 echo "case 4: a bad flag [t+${SECONDS}s]"
