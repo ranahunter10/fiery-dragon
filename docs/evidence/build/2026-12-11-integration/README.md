@@ -10,6 +10,7 @@
 - [`ci-lint-checks.txt`](ci-lint-checks.txt): CI's first job, step by step: ruff, the schema check, the exit-call check, the code map, the journals, the evidence checksums.
 - [`make-check.txt`](make-check.txt): `make check`, which builds libbpf, bpftool, the BPF objects, the skeletons, `p15d` and the tools, then runs the layout check, the C unit tests, the exit and hardening checks, the Python reader against the C writer, every Python test file, and the evidence checksums.
 - [`c-variants.txt`](c-variants.txt): CI's other C runs: the clang build with `-Werror` and its C tests, the C tests under ASan and UBSan, the queue under TSan.
+- [`mutate-records.txt`](mutate-records.txt): `daemon/tests/mutate_records.py`, the record checks' planted-bug sweep, on the merged code. (`mutate_p15d.py`'s sweep needs BPF loads, so it is owed with the VM run; its 132 anchors were checked to occur exactly once each in the merged files.)
 
 ## Results
 
@@ -21,7 +22,8 @@
 | CI's first job passes: ruff, schema, exit calls, code map (220 files), journals (0 problems), evidence (96 checksum files, 0 failed) | MEAS | `ci-lint-checks.txt` |
 | `make check` passes: 32 test files, 0 failed; hardening present in `p15-spine` and `p15d`; 96 checksum files, 0 failed | MEAS | `make-check.txt` |
 | The clang `-Werror` build and C tests, the ASan/UBSan C tests and the TSan queue test pass | MEAS | `c-variants.txt` |
-| Not run here: the BPF smoke loads, `it-p15d` end to end, the recursion and network probes, the flow-cost harness (CI's 7.0 runner); the VM matrix | OPEN | — |
+| The record checks' mutation sweep kills 127 of 127 planted bugs on the merged code; every anchor of both sweeps (127 and 132) occurs exactly once | MEAS | `mutate-records.txt` |
+| Not run here: the BPF smoke loads, `it-p15d` end to end, the recursion and network probes, the flow-cost harness (CI's 7.0 runner); `mutate_p15d.py`'s sweep and the VM matrix | OPEN | — |
 
 ## How `docs/STATE.md` was rebuilt
 
