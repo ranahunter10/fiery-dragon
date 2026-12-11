@@ -9,6 +9,9 @@
 #ifndef P15_RUN_H
 #define P15_RUN_H
 
+#define P15_LINKS_MAX 48                  /* the most links p15d can record: 4 with the spine alone (E-0308); the count with
+					  * every program on is in the code=links line at the start */
+
 #include <stdatomic.h>
 #include <stdint.h>
 
@@ -57,6 +60,9 @@ struct p15_run {
 	uint64_t bulk_base[P15_CTR_MAX];
 	_Atomic uint64_t net_drained, net_invalid;
 	_Atomic uint64_t bulk_fill_max;          /* interval field */
+	_Atomic uint64_t flow_fill_max;          /* interval field: FLOW's ring (ADR-0051 draft) */
+	_Atomic uint64_t flow_deferred;          /* polls that left FLOWs in their ring to keep batches free */
+	uint32_t flow_ring_bytes, flow_keep;     /* FLOW's ring and its batch reserve; 0 without --flow */
 
 	/* file identity (ADR-0015, bpf/include/p15_file.h): counters by named slot, as bulk[] for NET */
 	_Atomic uint64_t filec[P15_CTR_MAX];
@@ -69,6 +75,37 @@ struct p15_run {
 	int n_file_kprobe;
 	_Atomic uint64_t fentry_missed, file_kprobe_missed;
 	uint64_t fentry_missed_base, file_kprobe_missed_base;
+
+	/* data flow (ADR-0005, bpf/include/p15_flow.h): counters by named slot, in their own map, and
+	 * FLOW and FILE records on the bulk ring counted apart from file identity so the books (B1-B5)
+	 * stay separable. The six flow programs' skips are losses (run DEGRADED). */
+	_Atomic uint64_t flowc[P15_CTR_MAX];
+	uint64_t flowc_base[P15_CTR_MAX];
+	uint64_t flow_selftest_consumed;         /* FLOW and FILE records the self-tests took from the bulk ring */
+	_Atomic uint64_t flow_drained, flow_invalid;
+	int flow_prog_fd[6];                     /* vfs_read/write/readv/writev and the two sock tracepoints */
+	int n_flow_prog;
+	_Atomic uint64_t flow_missed;
+	uint64_t flow_missed_base;
+	int flow_attached;                       /* the flow programs are attached (--flow): the end counts their open calls */
+	/* the canary (ADR-0019 G4.4, canary.h): written by the drain thread, read by the writer. The
+	 * canary_bad_* fields describe the last canary that failed, and are valid when canary_seq is
+	 * even and unchanged across the read. */
+	_Atomic uint64_t canary_seq, canary_runs, canary_missed, canary_late, canary_spawn_failed, canary_exec_failed,
+			 canary_unfinished, canary_stalled, canary_bad_n, canary_bad_spawn_ns;
+	_Atomic uint32_t canary_bad_kind, canary_bad_pid, canary_bad_want, canary_bad_seen, canary_bad_late_ms;
+	uint32_t canary_want;                    /* what every canary must cause (P15_CANARY_* mask), for SELF_STATS */
+	/* p15d's own links (selfcheck.h): filled by main after the programs are attached, checked by
+	 * the writer at every stats tick */
+	struct p15_link_ref {
+		int fd;
+		uint32_t id, prog_id;
+		char name[32];
+	} links[P15_LINKS_MAX];
+	int n_links;
+	_Atomic int links_closing;               /* main is detaching: a link that goes now is not a finding */
+	_Atomic uint64_t link_checks, link_missing;
+	uint64_t link_gone;                      /* writer only: bit i set once link i was found gone */
 
 	/* events the kernel skipped before our programs ran (ADR-0020 rule 3): bpf_prog_info.recursion_misses
 	 * of each attached program, read by the drain; *_base is the read after the self-tests */
@@ -83,6 +120,10 @@ struct p15_run {
 	/* writer side */
 	_Atomic uint64_t spine_written, spine_drain_lost;
 	_Atomic uint64_t net_written, net_drain_lost;   /* every bulk-ring record (NET and file identity) */
+	/* records not written because the disk is (nearly) full (space.h, F-02): shed by the guard or in
+	 * a batch the filesystem refused. Terms of the books beside *_written and *_drain_lost. */
+	_Atomic uint64_t spine_shed, net_shed, daemon_shed;
+	_Atomic uint64_t fork_shed, exit_shed;   /* among spine_shed, for the reader's process-tree check */
 	_Atomic int invariant;                   /* enum p15_invariant, set at the end */
 
 	/* the closing snapshot (ADR-0023 rule 1): main asks while the hooks are attached, the writer

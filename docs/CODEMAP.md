@@ -39,7 +39,7 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 
 | File | Job | Public names |
 |---|---|---|
-| [`flow_cost.bpf.c`](../bench/flow_cost/flow_cost.bpf.c) | what step 2b's read hook costs per call on vfs_read with each way of keeping FLOW's start time (step 2b design checks §2 and §4, decision waiting 13). | `kprobe.session/vfs_read` |
+| [`flow_cost.bpf.c`](../bench/flow_cost/flow_cost.bpf.c) | what step 2b's read hook costs per call on vfs_read with each way of keeping FLOW's start time (step 2b design checks §2 and §4, decision waiting 13). | `kprobe.session/vfs_read`, `kprobe.session/security_file_permission`, `kprobe.multi/security_file_permission` |
 | [`flow_cost.c`](../bench/flow_cost/flow_cost.c) | what step 2b's read hook costs per vfs_read call with each way of keeping FLOW's start time, paired by round (step 2b design checks §2 and §4; decision waiting 13; ADR-0018 rule... |  |
 | [`summarize.py`](../bench/flow_cost/summarize.py) | Summarize flow_cost output (bench/flow_cost/flow_cost.c) as the ADR-0018 rule 2 report. | `ParseError`, `parse`, `series`, `report` |
 | [`test_summarize.py`](../bench/flow_cost/test_summarize.py) | Tests for bench/flow_cost/summarize.py on synthetic flow_cost output with a known answer. | `synth`, `added`, `Report` |
@@ -77,6 +77,12 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 | [`open_sections.c`](../bench/open_sections/open_sections.c) | where the file programs' time goes, section by section, and how often the kernel skips the path program when tasks contend for the CPUs (STATE decisions waiting 1 and 2). |  |
 | [`summarize.py`](../bench/open_sections/summarize.py) | Summarize open_sections output (bench/open_sections/open_sections.c). | `ParseError`, `parse`, `single`, `contend`, `report` |
 | [`test_summarize.py`](../bench/open_sections/test_summarize.py) | Tests for the open_sections report (bench/open_sections/summarize.py). | `single`, `contend`, `Single`, `Contend` |
+
+## bench/p15d_path
+
+| File | Job | Public names |
+|---|---|---|
+| [`p15d_path.c`](../bench/p15d_path/p15d_path.c) | what each step of p15d's user-space path costs per record, without the kernel. |  |
 
 ## bench/path_walk
 
@@ -149,7 +155,7 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 |---|---|---|
 | [`check.py`](../bench/soak/check.py) | The soak's ground-truth checks (bench/soak/workload.py's log against the WAL and the graph). | `Truth`, `graph_wants`, `graph_check` |
 | [`soak.py`](../bench/soak/soak.py) | The soak (gate 4 of STATE decision 28): p15d under real programs for a long run, sampled as it goes, then every operation the workload logged checked against the WAL and the gra... | `SoakError`, `prom`, `threads`, `rss_kb`, `du`, `wait_started`, `emit`, `finish` |
-| [`summarize.py`](../bench/soak/summarize.py) | Summarize a soak (bench/soak/soak.py): gate 4 of STATE decision 28. | `ParseError`, `kv`, `parse`, `graph_books`, `late_samples`, `report` |
+| [`summarize.py`](../bench/soak/summarize.py) | Summarize a soak (bench/soak/soak.py): gate 4 of STATE decision 28. | `ParseError`, `kv`, `parse`, `graph_books`, `late_samples`, `flow_lines`, `report` |
 | [`test_soak.py`](../bench/soak/test_soak.py) | Tests for the soak's checks and report (bench/soak/check.py, summarize.py, soak.py's parsers). | `opn`, `exe`, `net`, `Truth`, `Prom`, `soak_text`, `Report` |
 | [`workload.py`](../bench/soak/workload.py) | The soak's workload (gate 4 of STATE decision 28): real programs in a loop, each step logging what it did, so the soak can check that capture saw every one of those things. | `boot_ns`, `run`, `which`, `step_compile`, `step_git`, `step_archive`, `step_pyfiles`, `step_http`, `step_shell`, `step_memfd` |
 
@@ -160,6 +166,7 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 | [`p15_counters.h`](../bpf/include/p15_counters.h) | Per-cause counters shared by the BPF programs and the daemon (ADR-0006, accounting invariant). |  |
 | [`p15_dpath.h`](../bpf/include/p15_dpath.h) | a file's path by walking its dentries and mounts, the way the kernel's d_path does (fs/d_path.c v7.0: d_path L265-292, prepend_path L155-196, __prepend_path L101-139), for a pro... |  |
 | [`p15_file.h`](../bpf/include/p15_file.h) | File identity (ADR-0015, STATE decision 19): what file.bpf.c and p15d share. |  |
+| [`p15_flow.h`](../bpf/include/p15_flow.h) | Data flow (ADR-0005, STATE decisions 18 and 47): the counters the flow programs in file.bpf.c keep, in their own mmapable map (bpf/include/p15_counters.h layout, P15_FLC__N name... |  |
 | [`p15_kernel.h`](../bpf/include/p15_kernel.h) | Kernel facts the BPF programs need that vmlinux.h does not carry (macros are not in BTF). |  |
 | [`p15_prof.h`](../bpf/include/p15_prof.h) | Section timing for bench/open_sections (STATE decision waiting 1): where the file programs' time goes, section by section. |  |
 | [`p15_snap.h`](../bpf/include/p15_snap.h) | The process snapshot's books (ADR-0007 rule 3, ADR-0023), shared by snap.bpf.c, which counts, and p15d, which zeroes them before each snapshot and copies them into SNAP_DONE aft... |  |
@@ -168,7 +175,7 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 
 | File | Job | Public names |
 |---|---|---|
-| [`file.bpf.c`](../bpf/progs/file.bpf.c) | file identity (ADR-0015 rules 1-9, ADR-0027, STATE decision 19), proven by the step 2a dry run (bpf/test/sliceb_probe, E-0145, E-0146): fentry/security_file_open OPEN with bpf_d... | `fentry/security_file_open → file_open_path`, `kprobe.session/security_file_open`, `kprobe.multi/security_file_free`, `kprobe.multi/security_inode_free`, `iter/task_file` |
+| [`file.bpf.c`](../bpf/progs/file.bpf.c) | file identity (ADR-0015 rules 1-9, ADR-0027, STATE decision 19), proven by the step 2a dry run (bpf/test/sliceb_probe, E-0145, E-0146): fentry/security_file_open OPEN with bpf_d... | `fentry/security_file_open → file_open_path`, `kprobe.session/security_file_open`, `iter/bpf_map_elem`, `kprobe.multi/security_file_free`, `kprobe.multi/security_inode_free`, `kprobe.session/vfs_read`, `kprobe.session/vfs_write`, `kprobe.session/vfs_readv`, `kprobe.session/vfs_writev`, `tracepoint/sock/sock_send_length`, `tracepoint/sock/sock_recv_length`, `iter/task` (+1) |
 | [`net.bpf.c`](../bpf/progs/net.bpf.c) | network intent (ADR-0004). | `fexit/inet_stream_connect → net_connect_stream`, `fexit/inet_dgram_connect → net_connect_dgram`, `fexit/inet_accept → net_accept`, `fexit/inet_listen → net_listen`, `fexit/inet_bind → net_bind4`, `fexit/inet6_bind → net_bind6` |
 | [`snap.bpf.c`](../bpf/progs/snap.bpf.c) | the process snapshot (ADR-0007 rule 3, ADR-0023). | `iter.s/task` |
 | [`spine.bpf.c`](../bpf/progs/spine.bpf.c) | the process spine (ADR-0003, ADR-0020). | `tp_btf/sched_process_fork → spine_fork`, `tracepoint/sched/sched_process_exec`, `tracepoint/sched/sched_process_exit`, `tracepoint/task/task_rename` |
@@ -196,18 +203,22 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 
 | File | Job | Public names |
 |---|---|---|
+| [`barrier.c`](../daemon/barrier.c) | See barrier.h. | `p15_barrier` |
+| [`barrier.h`](../daemon/barrier.h) | A grace-period barrier from user space (docs/research/2026-11-13-detach-fault-design.md §3.1). | `p15_barrier` |
+| [`canary.c`](../daemon/canary.c) | See canary.h. | `p15_canary_see`, `p15_canary_tick`, `p15_canary_oversleep`, `p15_canary_paused`, `p15_canary_stop` |
+| [`canary.h`](../daemon/canary.h) | a continuous self-test (ADR-0019 G4.4; docs/research/2026-11-14-canary-and-self-check.md). | `p15_canary_see`, `p15_canary_tick`, `p15_canary_oversleep`, `p15_canary_paused`, `p15_canary_stop` |
 | [`compiler.h`](../daemon/compiler.h) | Compiler attributes shared by the daemon (ADR-0019 G2). |  |
-| [`config.c`](../daemon/config.c) | Strict command-line configuration for p15d (ADR-0019 G1). | `p15_config_usage`, `p15_config_parse`, `p15_config_meta` |
-| [`config.h`](../daemon/config.h) | p15d's configuration: command-line flags only, parsed strictly (ADR-0019 G1). | `p15_config_parse`, `p15_config_meta`, `p15_config_usage` |
+| [`config.c`](../daemon/config.c) | Strict command-line configuration for p15d (ADR-0019 G1). | `p15_config_usage`, `p15_config_parse`, `p15_flow_keep`, `p15_file_map_auto`, `p15_config_meta` |
+| [`config.h`](../daemon/config.h) | p15d's configuration: command-line flags only, parsed strictly (ADR-0019 G1). | `p15_config_parse`, `p15_flow_keep`, `p15_file_map_auto`, `p15_config_meta`, `p15_config_usage` |
 | [`counters.c`](../daemon/counters.c) | (no header comment) | `p15_counters_configure`, `p15_counters_verify`, `p15_counters_map`, `p15_counters_unmap`, `p15_counters_sum_rows`, `p15_counters_sum` |
 | [`counters.h`](../daemon/counters.h) | The BPF loss counters, read without a bpf() map call (ADR-0026). | `p15_counters_configure`, `p15_counters_verify`, `p15_counters_map`, `p15_counters_unmap`, `p15_counters_sum`, `p15_counters_sum_rows` |
 | [`crc32c.c`](../daemon/crc32c.c) | CRC32C (Castagnoli). | `p15_crc32c_table`, `p15_crc32c`, `p15_crc32c_impl` |
 | [`crc32c.h`](../daemon/crc32c.h) | CRC32C (Castagnoli, CRC-32/ISCSI): the checksum of WAL batches (docs/formats/p15w-v1.md). | `p15_crc32c`, `p15_crc32c_table`, `p15_crc32c_impl` |
-| [`drain.c`](../daemon/drain.c) | The drain thread's work (ADR-0006 rule 4, ADR-0017 layers 2-4). | `p15_daemon_hdr`, `p15_drain_room`, `p15_drain_free`, `p15_poll_next`, `p15_drain_poll`, `p15_drain_finish` |
-| [`drain.h`](../daemon/drain.h) | The drain (ADR-0006 rule 4, ADR-0017 layers 2-4): waits on the BPF rings, makes room in a queue batch, reads no more records than fit, checks each and copies it at its own len, ... | `p15_drain_free`, `p15_drain_room`, `p15_poll_next`, `p15_drain_poll`, `p15_drain_finish`, `p15_daemon_hdr` |
+| [`drain.c`](../daemon/drain.c) | The drain thread's work (ADR-0006 rule 4, ADR-0017 layers 2-4). | `p15_daemon_hdr`, `p15_drain_room`, `p15_drain_free`, `p15_drain_add_flow`, `p15_poll_next`, `p15_drain_poll`, `p15_drain_finish` |
+| [`drain.h`](../daemon/drain.h) | The drain (ADR-0006 rule 4, ADR-0017 layers 2-4): waits on the BPF rings, makes room in a queue batch, reads no more records than fit, checks each and copies it at its own len, ... | `p15_drain_add_flow`, `p15_drain_free`, `p15_drain_room`, `p15_poll_next`, `p15_drain_poll`, `p15_drain_finish`, `p15_daemon_hdr` |
 | [`exitcodes.h`](../daemon/exitcodes.h) | The daemon's exit codes: the only values p15d may exit with (ADR-0019 G2.2). |  |
-| [`loader.c`](../daemon/loader.c) | Loading the spine programs and the self-test (ADR-0003). | `p15_loader_start`, `p15_loader_detach`, `p15_loader_free`, `p15_loader_bulk_rb_fd` |
-| [`loader.h`](../daemon/loader.h) | Open, size, load and attach the BPF programs, then run the load-time self-test (ADR-0003). | `p15_loader_start`, `p15_loader_detach`, `p15_loader_free`, `p15_loader_spine_rb_fd`, `p15_loader_counters_fd`, `p15_loader_bulk_rb_fd`, `p15_loader_bulk_counters_fd`, `p15_loader_file_counters_fd` |
+| [`loader.c`](../daemon/loader.c) | Loading the spine programs and the self-test (ADR-0003). | `p15_loader_flow_ring`, `p15_loader_test_open_end`, `p15_loader_start`, `p15_loader_flow_gate`, `p15_loader_flow_count`, `p15_loader_file_gate`, `p15_loader_file_count`, `p15_loader_detach`, `p15_loader_free`, `p15_loader_bulk_rb_fd`, `p15_loader_flow_rb_fd` |
+| [`loader.h`](../daemon/loader.h) | Open, size, load and attach the BPF programs, then run the load-time self-test (ADR-0003). | `p15_loader_test_open_end`, `p15_loader_flow_ring`, `p15_loader_start`, `p15_loader_flow_gate`, `p15_loader_flow_count`, `p15_loader_file_gate`, `p15_loader_file_count`, `p15_loader_detach`, `p15_loader_free`, `p15_loader_spine_rb_fd`, `p15_loader_counters_fd`, `p15_loader_bulk_rb_fd` (+4) |
 | [`p15_spine.c`](../daemon/p15_spine.c) | load and attach the spine programs (ADR-0003), then p15-spine selftest run the load-time self-test once; exit 0 only if it passes p15-spine dump SECONDS run the self-test, then ... |  |
 | [`p15d.c`](../daemon/p15d.c) | the capture daemon (Phase 1 step 4b; ADR-0006, 0007, 0017, 0019). |  |
 | [`p15w_inspect.c`](../daemon/p15w_inspect.c) | check and summarise a P15W run directory or segment files (ADR-0007 "tools/wal-inspect"). |  |
@@ -217,17 +228,23 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 | [`records.h`](../daemon/records.h) | Checking and printing records (ADR-0008 rule 5: never read past len). | `p15_rec_check`, `p15_is_file_type`, `p15_type_name`, `p15_rec_format`, `p15_exec_filename`, `p15_exec_argv`, `p15_exec_exe_name` |
 | [`run.c`](../daemon/run.c) | The run state machine and the single fatal path (ADR-0019 G2). | `p15_run_set_state`, `p15_fail`, `p15_writer_stalled`, `p15_run_exit_code` |
 | [`run.h`](../daemon/run.h) | everything p15d's two threads share, the run state machine and the single fatal path (ADR-0019 G2). | `p15_run_set_state`, `p15_fail`, `p15_run_exit_code`, `p15_boot_ns`, `p15_mono_ns`, `p15_writer_stalled` |
+| [`selfcheck.c`](../daemon/selfcheck.c) | See selfcheck.h. | `p15_links_add`, `p15_links_check` |
+| [`selfcheck.h`](../daemon/selfcheck.h) | p15d checks its own links (docs/research/2026-11-14-canary-and-self-check.md; the research note's I4). | `p15_links_add`, `p15_links_check` |
 | [`selftest.c`](../daemon/selftest.c) | (no header comment) | `p15_rec_list_add`, `p15_rec_list_free`, `p15_selftest_exec_facts`, `p15_selftest_eval`, `p15_selftest_run_ex`, `p15_selftest_run` |
 | [`selftest.h`](../daemon/selftest.h) | Load-time self-test of the spine (ADR-0003): a test child performs known lifecycle operations and the records attributed to it, and only to it, must match exactly. | `p15_rec_list_add`, `p15_rec_list_free`, `p15_selftest_exec_facts`, `p15_selftest_eval`, `p15_selftest_run`, `p15_selftest_run_ex` |
 | [`selftest_file.c`](../daemon/selftest_file.c) | The file-identity self-test (ADR-0015 confirmation 1). |  |
 | [`selftest_file.h`](../daemon/selftest_file.h) | Load-time self-test of the file-identity programs (ADR-0015 confirmation 1, ADR-0003). |  |
+| [`selftest_flow.c`](../daemon/selftest_flow.c) | The data-flow self-test (ADR-0005, ADR-0003). |  |
+| [`selftest_flow.h`](../daemon/selftest_flow.h) | Load-time self-test of the data-flow programs (ADR-0005, ADR-0003), run once they are attached. |  |
 | [`selftest_net.c`](../daemon/selftest_net.c) | The network-intent self-test (ADR-0004 rule 6). | `p15_selftest_net` |
 | [`selftest_net.h`](../daemon/selftest_net.h) | Load-time self-test of the network-intent programs (ADR-0004 rule 6, ADR-0003). |  |
 | [`snapshot.c`](../daemon/snapshot.c) | the iterator, the read loop, the WAL (ADR-0007 rule 3). | `p15_snapshot_init`, `p15_snapshot_set_fd`, `p15_snapshot_free`, `p15_snapshot_take`, `p15_snapshot_on_open` |
 | [`snapshot.h`](../daemon/snapshot.h) | The process snapshot (ADR-0007 rule 3, ADR-0023). | `p15_snap_frame_feed`, `p15_snap_frame_end`, `p15_snap_books_fill`, `p15_snap_fd_books_fill`, `p15_snap_books_close`, `p15_snapshot_init`, `p15_snapshot_free`, `p15_snapshot_set_fd`, `p15_snapshot_take`, `p15_snapshot_on_open` |
 | [`snapshot_frame.c`](../daemon/snapshot_frame.c) | Framing and checking a process snapshot's output (ADR-0007 rule 3). | `p15_snap_frame_feed`, `p15_snap_frame_end`, `p15_snap_books_fill`, `p15_snap_fd_books_fill`, `p15_snap_books_close` |
+| [`space.c`](../daemon/space.c) | See space.h. | `p15_space_sizes`, `p15_space_init`, `p15_space_refresh`, `p15_space_wrote`, `p15_space_full`, `p15_space_allows`, `p15_space_level_name` |
+| [`space.h`](../daemon/space.h) | The WAL's free-space guard (the design review's F-02; docs/research/2026-11-14-full-disk.md). | `p15_space_sizes`, `p15_space_init`, `p15_space_refresh`, `p15_space_wrote`, `p15_space_full`, `p15_space_allows`, `p15_space_level_name` |
 | [`wal.c`](../daemon/wal.c) | P15W v1.0 writer, batch builder and scanner. | `p15w_open`, `p15w_append`, `p15w_tick`, `p15w_due_ns`, `p15w_close`, `p15w_take_fsync_max`, `p15w_batch_init`, `p15w_batch_free`, `p15w_batch_add`, `p15w_batch_flush`, `p15w_header_get`, `p15w_scan_buf` (+1) |
-| [`wal.h`](../daemon/wal.h) | writer, batch builder and scanner (ADR-0007). | `p15w_open`, `p15w_append`, `p15w_tick`, `p15w_due_ns`, `p15w_close`, `p15w_stats`, `p15w_take_fsync_max`, `p15w_segment_index`, `p15w_fd`, `p15w_batch_init`, `p15w_batch_free`, `p15w_batch_add` (+4) |
+| [`wal.h`](../daemon/wal.h) | writer, batch builder and scanner (ADR-0007). | `p15w_open`, `p15w_append`, `p15w_tick`, `p15w_due_ns`, `p15w_close`, `p15w_stats`, `p15w_take_fsync_max`, `p15w_segment_index`, `p15w_hold_rotation`, `p15w_fd`, `p15w_batch_init`, `p15w_batch_free` (+5) |
 | [`writer.c`](../daemon/writer.c) | The WAL writer thread (ADR-0017 layer 2, ADR-0019 G4.1). | `p15_invariant_check`, `p15_writer_wait_ms`, `p15_writer_main` |
 | [`writer.h`](../daemon/writer.h) | The WAL writer thread (ADR-0017 layer 2): the only code that touches the disk. | `p15_writer_main`, `p15_writer_wait_ms`, `p15_invariant_check` |
 
@@ -235,19 +252,24 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 
 | File | Job | Public names |
 |---|---|---|
-| [`it_p15d.sh`](../daemon/tests/it_p15d.sh) | End-to-end test of p15d (root): real BPF programs, real WAL, checked by p15w-inspect and by the Python reader. | `ok`, `bad`, `check`, `counts`, `inspect`, `storm`, `started`, `true_execs`, `skips`, `recon`, `pid1`, `qstat` |
+| [`it_flow_open.py`](../daemon/tests/it_flow_open.py) | vfs calls still open when the flow programs detach (bpf/include/p15_flow.h; docs/research/2026-11-13-detach-fault-design.md). | `child`, `hold`, `check` |
+| [`it_open_end.py`](../daemon/tests/it_open_end.py) | opens in flight when the open path's session detaches (bpf/include/p15_file.h; docs/research/2026-11-14-open-session-end-count.md). | `hold`, `check` |
+| [`it_p15d.sh`](../daemon/tests/it_p15d.sh) | End-to-end test of p15d (root): real BPF programs, real WAL, checked by p15w-inspect and by the Python reader. | `ok`, `bad`, `check`, `counts`, `inspect`, `storm`, `stopwait`, `started`, `true_execs`, `skips`, `recon`, `pid1` (+10) |
 | [`it_provenance.py`](../daemon/tests/it_provenance.py) | code provenance in a real run (ADR-0025 confirmation 2). | `kdev`, `ident`, `workload`, `check` |
 | [`mutate_p15d.py`](../daemon/tests/mutate_p15d.py) | Mutation sweep for p15d's modules (CONTRIBUTING §6): queue, config, drain, writer, run, counters, startup. |  |
 | [`mutate_records.py`](../daemon/tests/mutate_records.py) | Mutation sweep for the record checks and formatting, daemon/records.c (CONTRIBUTING §6). |  |
 | [`mutate_wal.py`](../daemon/tests/mutate_wal.py) | Mutation sweep for the WAL writer (CONTRIBUTING: every gate is checked by mutation sweeps). |  |
+| [`test_canary.c`](../daemon/tests/test_canary.c) | Unit tests for the canary's verdict (daemon/canary.c, ADR-0019 G4.4). |  |
 | [`test_config.c`](../daemon/tests/test_config.c) | Unit tests for p15d's strict configuration parser (daemon/config.c, ADR-0019 G1). |  |
 | [`test_counters.c`](../daemon/tests/test_counters.c) | Unit tests for the counter storage (ADR-0026): the row layout and its sum, and configure verify against the spine's real map definition (the skeleton is opened, never loaded, so... |  |
 | [`test_exitcodes.c`](../daemon/tests/test_exitcodes.c) | The exit-code table (daemon/exitcodes.h, ADR-0019 G2.2): every code is distinct, documented, and outside the values the runtime and the shell use (1, 2, 126 and above). |  |
+| [`test_open_iter.c`](../daemon/tests/test_open_iter.c) | The end's count of opens in flight (bpf/include/p15_file.h), on planted open-file entries: the shipped object's iterator file_open_iter, loaded alone (every other program's auto... |  |
 | [`test_queue.c`](../daemon/tests/test_queue.c) | Unit tests for the SPSC batch queue (daemon/queue.c), single-threaded and with a real producer and consumer thread. |  |
 | [`test_records.c`](../daemon/tests/test_records.c) | Unit tests for p15_rec_check and p15_rec_format on the daemon records (CLOCK_SYNC, STATS, GAP, END) and the fixed-size rule for every type. |  |
 | [`test_run.c`](../daemon/tests/test_run.c) | Unit tests for the run state machine, the exit code and the accounting invariant (daemon/run.c, daemon/writer.c p15_invariant_check; ADR-0006 rule 6, ADR-0019 G2). |  |
 | [`test_selftest.c`](../daemon/tests/test_selftest.c) | Unit tests for the record checks and the self-test evaluation, on synthetic records. |  |
 | [`test_snapshot.c`](../daemon/tests/test_snapshot.c) | Unit tests for the snapshot's framing and books (daemon/snapshot_frame.c): records split across reads, a record that fails its check, one from another snapshot, a WAL that refus... |  |
+| [`test_space.c`](../daemon/tests/test_space.c) | The WAL's free-space guard (daemon/space.c, F-02), with an injected free-space reader: the sizes, the levels and what each lets through, the hysteresis, the estimate between rea... |  |
 | [`test_wal.c`](../daemon/tests/test_wal.c) | Unit tests for the P15W writer, batch builder, scanner and recovery (docs/formats/p15w-v1.md). |  |
 | [`wal_fixture.c`](../daemon/tests/wal_fixture.c) | write a small P15W run with one or more records of every type, through the C writer (daemon/wal.c), so the Python reader's test (python/tests/it_wal_c.py) can check that it deco... |  |
 
@@ -273,10 +295,13 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 | [`__init__.py`](../python/p15/graph/__init__.py) | Graph v0 (ADR-0028): a run's records as DuckDB tables, the provenance graph over them, and exports. |  |
 | [`__main__.py`](../python/p15/graph/__main__.py) | python3 -m p15.graph RUN_DIR OUT.duckdb [--pidsmaker DIR]: build a run's graph file, print its books. |  |
 | [`build.py`](../python/p15/graph/build.py) | Graph v0 (ADR-0028): a run's WAL -> a DuckDB file with the raw record tables and the graph. | `text`, `addr`, `Result`, `read`, `proc_rows`, `image_rows`, `statements`, `label`, `build` |
-| [`graph.sql`](../python/p15/graph/graph.sql) | Graph v0 (ADR-0028): the provenance graph of one run, built from the raw record tables (schema/generated/p15_records.sql) and the process tree (`proc_src`, filled by build.py fr... | `clock`, `fact_row`, `obj_facts`, `fid_row`, `openfile`, `exec_file`, `file_src`, `exec_name`, `sock_src`, `node`, `proc`, `proc_image` (+9) |
+| [`graph.sql`](../python/p15/graph/graph.sql) | Graph v0 (ADR-0028): the provenance graph of one run, built from the raw record tables (schema/generated/p15_records.sql) and the process tree (`proc_src`, filled by build.py fr... | `clock`, `fact_row`, `obj_facts`, `sock_obj`, `fid_row`, `openfile`, `exec_file`, `file_src`, `exec_name`, `sock_src`, `node`, `proc` (+10) |
 | [`pidsmaker.py`](../python/p15/graph/pidsmaker.py) | Export a graph file to the tables PIDSMaker reads (ADR-0028 rule 7). | `export` |
 | [`raw.py`](../python/p15/graph/raw.py) | every record of a run, one DuckDB table per record type. | `row`, `column`, `insert_rows`, `Loader`, `create`, `load` |
-| [`track.py`](../python/p15/graph/track.py) | Backward and forward tracking on a graph file (BackTracker's rule, King and Chen SOSP'03, R-046). | `prepare`, `backward`, `forward`, `resolve`, `describe` |
+| [`rules.py`](../python/p15/graph/rules.py) | Rules over the graph for known fileless patterns: the first detection tier (Phase II report §1.10.7). | `Alert`, `run` |
+| [`story.py`](../python/p15/graph/story.py) | The attack path around one node, readable: what led to it and what it led to. | `pick_start`, `why_chain`, `build`, `called_as`, `text`, `chip`, `page`, `doc` |
+| [`track.py`](../python/p15/graph/track.py) | Backward and forward tracking on a graph file (BackTracker's rule, King and Chen SOSP'03, R-046). | `prepare`, `backward`, `forward`, `span`, `resolve`, `describe` |
+| [`viewer.py`](../python/p15/graph/viewer.py) | The attack path as a story to step through: one self-contained HTML page (the storybook). | `StoryError`, `short`, `kind_of`, `node`, `validate`, `from_text`, `embed`, `render`, `sha256` |
 
 ## python/tests
 
@@ -285,12 +310,14 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 | [`it_wal_c.py`](../python/tests/it_wal_c.py) | decode, field by field, the run that daemon/tests/wal_fixture.c wrote through daemon/wal.c. | `CWriterRun` |
 | [`p15w_build.py`](../python/tests/p15w_build.py) | build P15W segments and ADR-0008 records in memory, with every field open to being broken on purpose. | `rec`, `batch`, `header`, `meta_for`, `write_run` |
 | [`scenario.py`](../python/tests/scenario.py) | a small synthetic p15d run with a known story, for the process tree, the port query and the reports. | `fork`, `exe`, `ren`, `ex`, `net`, `proc`, `snapshot`, `build` |
-| [`test_graph.py`](../python/tests/test_graph.py) | Graph v0 (ADR-0028): the raw tables, the node rules (ADR-0009, ADR-0015 rule 3, ADR-0027), the edges, the books and the PIDSMaker export, on synthetic runs whose every value is ... | `facts`, `hdr`, `opn`, `fd`, `close`, `run_of`, `Base`, `Profile`, `InsertRows`, `RawTables`, `FileNodes`, `OpenEdges` (+4) |
+| [`test_graph.py`](../python/tests/test_graph.py) | Graph v0 (ADR-0028): the raw tables, the node rules (ADR-0009, ADR-0015 rule 3, ADR-0027), the edges, the books and the PIDSMaker export, on synthetic runs whose every value is ... | `facts`, `hdr`, `opn`, `fd`, `close`, `flow`, `filerec`, `run_of`, `Base`, `Profile`, `InsertRows`, `RawTables` (+7) |
 | [`test_provenance.py`](../python/tests/test_provenance.py) | Code-provenance derivation (python/p15/provenance.py, ADR-0025): the classes computed from the raw EXEC v2 / PROC v2 facts. | `dec`, `exe`, `Backing`, `Streams`, `Writable`, `Unusual`, `Pipes` |
 | [`test_reconcile.py`](../python/tests/test_reconcile.py) | Tests for the process snapshots (snapshot.py), the tree's use of the opening one (proctree.py) and the ADR-0023 reconciliation (reconcile.py), on scenario.py's run with snapshots. | `Base`, `Snapshots`, `FdPass`, `TreeFromSnapshot`, `Reconcile` |
 | [`test_records.py`](../python/tests/test_records.py) | Tests for the record decoder (python/p15/records.py): every refusal p15_rec_check makes (daemon/records.c, same wording), no defaults, and the field helpers. | `dec`, `facts`, `Refusals`, `FileIdentity`, `SnapDoneV2`, `Decoding`, `flow`, `DataFlow`, `Helpers` |
+| [`test_rules.py`](../python/tests/test_rules.py) | p15.graph.rules and p15.graph.story on a hand-made graph: the demo's attack, and benign look-alikes each rule must not fire on. | `G`, `demo`, `Rules`, `Story` |
 | [`test_trace.py`](../python/tests/test_trace.py) | Tests for the process tree (proctree.py), the port query (net.py) and p15-trace's two reports (trace.py, report_html.py), on the synthetic run of scenario.py, whose story is known. | `Base`, `Tree`, `Port`, `TextReport`, `Html`, `Checker`, `Cli` |
-| [`test_track.py`](../python/tests/test_track.py) | the USING KEY queries against a plain-Python BackTracker on hand-made and random graphs, and on built graphs: a TCP connection crossed by its exact pairing, an overlay file and ... | `ref_backward`, `ref_forward`, `db_of`, `HandMade`, `Random`, `Built` |
+| [`test_track.py`](../python/tests/test_track.py) | the USING KEY queries against a plain-Python BackTracker on hand-made and random graphs (events at one moment and transfers over an interval), and on built graphs: a TCP connect... | `spans`, `ref_backward`, `ref_forward`, `db_of`, `HandMade`, `Random`, `Built` |
+| [`test_viewer.py`](../python/tests/test_viewer.py) | the story document read back from story.py's text report (the VM evidence of 2026-11-14), the format's checks, and the page. | `report`, `rules`, `embedded`, `EvidenceTest`, `StrictTest`, `ValidateTest`, `PageTest`, `CliTest`, `ShortTest` |
 | [`test_wal.py`](../python/tests/test_wal.py) | Tests for the P15W reader (python/p15/wal.py) against docs/formats/p15w-v1.md: every header check, every §4 stop cause and its torn/corrupt verdict, the run rules, and random da... | `Tmp`, `Crc`, `Header`, `Batches`, `Runs`, `BadRecords`, `Damage` |
 
 ## schema
@@ -342,3 +369,32 @@ opening files. Excluded: vendored code, `vmlinux.h`, generated schema files, doc
 | [`sliceb_attach_check.sh`](../tools/vm/sliceb_attach_check.sh) | Slice B attach-point check (ADR-0005, ADR-0015; design checks O1-O3, O5 in docs/research/2026-11-09-slice-b-design-checks.md). |  |
 | [`stalls.py`](../tools/vm/stalls.py) | Find the guest's stalls in its kernel log and name the matrix steps they touched (E-0250). | `signs`, `stalls`, `steps`, `touched`, `report` |
 | [`test_stalls.py`](../tools/vm/test_stalls.py) | Tests for tools/vm/stalls.py, on the guest's own lines from E-0250 (2026-11-13). | `Stalls` |
+
+## tools/workloads
+
+| File | Job | Public names |
+|---|---|---|
+| [`catcher.py`](../tools/workloads/catcher.py) | A stand-in for an attacker's machine, on loopback: listen on PORT, say so by creating READY, accept one connection, send SEND's contents if given (a controller's commands), then... |  |
+| [`compare.py`](../tools/workloads/compare.py) | Compare p15d's graph of a workload with what strace saw of it, and check an attack's manifest. | `ret_of`, `recall`, `compare`, `nodes_of`, `attack`, `has_fn`, `verdict`, `text` |
+| [`cost.sh`](../tools/workloads/cost.sh) | What p15d costs a real workload, end to end: each benign scenario timed without p15d and with p15d --flow, alternating (A B B A per pair of rounds, so drift hits both arms alike... | `one` |
+| [`oracle.py`](../tools/workloads/oracle.py) | what `strace -f -yy -ttt` saw, as facts to compare with p15d's graph (tools/workloads/compare.py). | `Facts`, `split_first_arg`, `fd_target`, `is_sock`, `calls`, `parse`, `load` |
+| [`recheck.py`](../tools/workloads/recheck.py) | Re-read a finished run's strace logs with today's witness (oracle.py) and compare its byte totals with the graph totals that run's compare.json kept. |  |
+| [`run.sh`](../tools/workloads/run.sh) | Real workloads and attack scenarios, each captured by p15d and watched by strace, then compared (tools/workloads/README.md). | `wait_for` |
+| [`test_oracle.py`](../tools/workloads/test_oracle.py) | strace's log read as facts (oracle.py), and the comparison with a graph (compare.py) on a hand-made graph with only the tables it reads. | `Oracle`, `graph`, `Compare` |
+
+## tools/workloads/scenarios
+
+| File | Job | Public names |
+|---|---|---|
+| [`a1-exfil.sh`](../tools/workloads/scenarios/a1-exfil.sh) | full Attack 1, download, execute, exfiltrate (all on loopback, every payload harmless): a stager (http.server on 18000) serves a binary (a copy of `id`); the victim's shell down... |  |
+| [`a2-revshell.sh`](../tools/workloads/scenarios/a2-revshell.sh) | full Attack 2, a reverse shell: a controller on 14445 sends three commands (id, uname -a, exit) to a shell that the victim connected out to it with bash's /dev/tcp (sh's stdin, ... |  |
+| [`a3-fileless.sh`](../tools/workloads/scenarios/a3-fileless.sh) | full Attack 3, code with no file left on disk: python3 copies `uname` into a memfd and runs it (R2, and R1: written by one process, run by another); then copies `hostname` to a ... |  |
+| [`a4-masquerade.sh`](../tools/workloads/scenarios/a4-masquerade.sh) | full Attack 4, masquerade and persistence: a copy of `bash` is dropped as .X11/kworker and run (R1); a python3 process renames itself to "kworker/0:1" (prctl PR_SET_NAME) and wr... |  |
+| [`a5-staged.sh`](../tools/workloads/scenarios/a5-staged.sh) | full Attack 5, staged exfiltration over two hops: tar gathers a documents directory into an archive (file -> tar -> archive file), then a separate python3 process sends the arch... |  |
+| [`a6-scan.sh`](../tools/workloads/scenarios/a6-scan.sh) | full Attack 6, a port scan: blocking connects with bash's /dev/tcp to 20 closed ports (each refused) and one open port (a catcher on 14447), then a line sent to the open one. |  |
+| [`w1-build.sh`](../tools/workloads/scenarios/w1-build.sh) | full A real C build: libbpf's sources and headers (the repo's submodule, copied) compiled into a static library with make -j3: make, the compiler driver, cc1, the assembler and ... |  |
+| [`w2-git.sh`](../tools/workloads/scenarios/w2-git.sh) | light git: a shallow clone of this repository over file://, then log, status and grep in the clone. |  |
+| [`w3-web.sh`](../tools/workloads/scenarios/w3-web.sh) | full A web server under parallel clients: python3's threading http.server on 127.0.0.1:18080 serving a 2 MiB file and a page; 30 requests by curl, 10 at a time; every download i... |  |
+| [`w4-archive.sh`](../tools/workloads/scenarios/w4-archive.sh) | full An archive round trip: the repo's docs copied, tarred and gzipped, checksummed, unpacked elsewhere and compared file by file. |  |
+| [`w5-python.sh`](../tools/workloads/scenarios/w5-python.sh) | full Python: an SQLite database of 20,000 rows written in one transaction and queried, its result dumped as JSON; then the repo's python package byte-compiled in a copy. |  |
+| [`w6-pipeline.sh`](../tools/workloads/scenarios/w6-pipeline.sh) | full A shell pipeline: find, xargs, cat, tr, sort, uniq and head over the system's copyright files: many processes joined by pipes. |  |

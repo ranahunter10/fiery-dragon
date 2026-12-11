@@ -27,13 +27,26 @@ static const struct opt OPTS[] = {
 	{ "--queue-batches",       U32(queue_batches),  4,   1024,       16,   0 },   /* STATE decision 46: 16 x 1 MiB, */
 	{ "--batch-kb",            U32(batch_kb),       16,  4096,       1024, 0 },   /* the same 16 MiB (E-0220, E-0223) */
 	{ "--test-drain-pause-ms", U32(drain_pause_ms), 0,   10000,      0,    0 },
-	{ "--file-map-entries",    U32(file_map_entries), 1024, 4194304, 65536,  0 },
+	{ "--file-map-entries",    U32(file_map_entries), 1024, 4194304, 0,      0 },   /* 0 (only as the default): from the host */
 	{ "--obj-map-entries",     U32(obj_map_entries),  1024, 4194304, 131072, 0 },
 	{ "--test-start-pause-ms", U32(start_pause_ms),   0,    10000,   0,      0 },
 	{ "--stop-stall-s",        U32(stop_stall_s),     1,    3600,    30,     0 },
 	{ "--test-writer-stall-ms", U32(writer_stall_ms), 0,    600000,  0,      0 },
 	{ "--test-writer-batch-ms", U32(writer_batch_ms), 0,    10000,   0,      0 },
 	{ "--poll-max-ms",         U32(poll_max_ms),      10,   1000,    200,    0 },   /* ADR-0030 */
+	{ "--flow-stop-wait-ms",   U32(flow_stop_wait_ms), 0,   10000,   200,    0 },
+	{ "--test-flow-cut-pause-ms", U32(flow_cut_pause_ms), 0, 10000,  0,      0 },
+	{ "--test-barrier-fail",   U32(barrier_fail),     0,    1,       0,      0 },
+	{ "--test-open-end-mode",  U32(open_end_mode),    0,    2,       0,      0 },
+	{ "--test-open-end-tgid",  U32(open_end_tgid),    0,    4194304, 0,      0 },
+	{ "--canary-s",            U32(canary_s),         0,    3600,    0,      0 },   /* ADR-0019 G4.4: 10 once its matrix has passed */
+	{ "--test-canary-blind",   U32(canary_blind),     0,    127,     0,      0 },
+	{ "--test-link-close",     U32(link_close),       0,    64,      0,      0 },
+	{ "--wal-space-low-mb",    U32(wal_space_low_mb), 0,    1048576, 0,      0 },   /* F-02; 0: auto (space.h) */
+	{ "--wal-space-reserve-mb", U32(wal_space_reserve_mb), 0, 1048576, 0,    0 },
+	{ "--wal-space-guard",     U32(wal_space_guard),  0,    1,       1,      0 },
+	{ "--flow-ring-kb",        U32(flow_ring_kb),     4,    262144,  4096,   1 },   /* F-01: FLOW's own ring */
+	{ "--flow-keep-batches",   U32(flow_keep_batches), 0,   1024,    0,      0 },   /* 0: a quarter of the queue */
 };
 #define NOPTS (sizeof(OPTS) / sizeof(OPTS[0]))
 
@@ -43,7 +56,7 @@ _Static_assert(16 * 1024 >= P15_RECORD_MAX_SIZE, "--batch-kb's minimum is smalle
 
 void p15_config_usage(FILE *f)
 {
-	fprintf(f, "usage: p15d --wal-dir DIR [--textfile PATH] [--no-rt] [--no-net] [--no-files] [--test-no-path-fentry]");
+	fprintf(f, "usage: p15d --wal-dir DIR [--textfile PATH] [--no-rt] [--no-net] [--no-files] [--flow] [--test-no-path-fentry] [--test-flow-file-fail-first]");
 	for (size_t i = 0; i < NOPTS; i++)
 		fprintf(f, " [%s N]", OPTS[i].flag);
 	fprintf(f, "\n");
@@ -88,8 +101,16 @@ int p15_config_parse(struct p15_config *c, int argc, char **argv, char *err, siz
 			c->files = 0;
 			continue;
 		}
+		if (!strcmp(f, "--flow")) {
+			c->flow = 1;
+			continue;
+		}
 		if (!strcmp(f, "--test-no-path-fentry")) {
 			c->test_no_path_fentry = 1;
+			continue;
+		}
+		if (!strcmp(f, "--test-flow-file-fail-first")) {
+			c->test_flow_file_fail_first = 1;
 			continue;
 		}
 		if (!strcmp(f, "--wal-dir") || !strcmp(f, "--textfile")) {
@@ -133,7 +154,41 @@ int p15_config_parse(struct p15_config *c, int argc, char **argv, char *err, siz
 		snprintf(err, errlen, "--batch-kb %u is larger than --rotate-mb %u", c->batch_kb, c->rotate_mb);
 		return -EINVAL;
 	}
+	if (c->flow && !c->files) {
+		snprintf(err, errlen, "--flow needs file identity: do not pass --no-files with it (ADR-0005)");
+		return -EINVAL;
+	}
+	if (c->test_flow_file_fail_first && !c->flow) {
+		snprintf(err, errlen, "--test-flow-file-fail-first needs --flow");
+		return -EINVAL;
+	}
+	if (c->flow_keep_batches >= c->queue_batches) {
+		snprintf(err, errlen, "--flow-keep-batches %u leaves FLOW no batch of --queue-batches %u", c->flow_keep_batches,
+			 c->queue_batches);
+		return -EINVAL;
+	}
 	return 0;
+}
+
+uint32_t p15_flow_keep(const struct p15_config *c)
+{
+	uint32_t keep = c->flow_keep_batches ? c->flow_keep_batches : c->queue_batches / 4;
+
+	return keep ? keep : 1;   /* --queue-batches' minimum is 4, so this is at least 1 and below it */
+}
+
+uint32_t p15_file_map_auto(uint64_t files_now, uint64_t mem_total_bytes)
+{
+	uint64_t want = files_now * P15_FILE_MAP_HEADROOM;
+	uint64_t cap = mem_total_bytes / P15_FILE_MAP_MEM_DIV / P15_FILE_MAP_ENTRY_BYTES;
+
+	if (cap > P15_FILE_MAP_MAX)
+		cap = P15_FILE_MAP_MAX;
+	if (want > cap)
+		want = cap;                 /* never more than its share of memory, nor than the option allows */
+	if (want < P15_FILE_MAP_DEFAULT)
+		want = P15_FILE_MAP_DEFAULT; /* never fewer than the fixed size it replaces */
+	return (uint32_t)want;
 }
 
 size_t p15_config_meta(const struct p15_config *c, struct p15w_kv *kv, char (*vals)[24], size_t max)
@@ -143,7 +198,11 @@ size_t p15_config_meta(const struct p15_config *c, struct p15w_kv *kv, char (*va
 		"config.spine_ring_kb", "config.bulk_ring_kb", "config.queue_batches", "config.batch_kb",
 		"config.test_drain_pause_ms", "config.file_map_entries", "config.obj_map_entries",
 		"config.test_start_pause_ms", "config.stop_stall_s", "config.test_writer_stall_ms",
-		"config.test_writer_batch_ms", "config.poll_max_ms",
+		"config.test_writer_batch_ms", "config.poll_max_ms", "config.flow_stop_wait_ms",
+		"config.test_flow_cut_pause_ms", "config.test_barrier_fail", "config.test_open_end_mode",
+		"config.test_open_end_tgid", "config.canary_s", "config.test_canary_blind", "config.test_link_close",
+		"config.wal_space_low_mb", "config.wal_space_reserve_mb", "config.wal_space_guard",
+		"config.flow_ring_kb", "config.flow_keep_batches",
 	};
 	size_t n = 0;
 
@@ -171,8 +230,20 @@ size_t p15_config_meta(const struct p15_config *c, struct p15w_kv *kv, char (*va
 		n++;
 	}
 	if (n < max) {
+		snprintf(vals[n], 24, "%s", c->flow ? "yes" : "no");
+		kv[n].key = "config.flow";
+		kv[n].value = vals[n];
+		n++;
+	}
+	if (n < max) {
 		snprintf(vals[n], 24, "%s", c->test_no_path_fentry ? "yes" : "no");
 		kv[n].key = "config.test_no_path_fentry";
+		kv[n].value = vals[n];
+		n++;
+	}
+	if (n < max) {
+		snprintf(vals[n], 24, "%s", c->test_flow_file_fail_first ? "yes" : "no");
+		kv[n].key = "config.test_flow_file_fail_first";
 		kv[n].value = vals[n];
 		n++;
 	}

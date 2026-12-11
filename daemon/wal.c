@@ -27,6 +27,7 @@ struct p15w {
 	unsigned seg;
 	uint64_t seg_bytes, seg_batches, opened_ns, last_sync_ns;
 	int dirty, in_open, failed;      /* failed: the first error, as -errno */
+	int hold_rotation;               /* p15w_hold_rotation: the disk is nearly full, no new segment */
 	struct p15w_stats st;
 };
 
@@ -92,7 +93,8 @@ static int now(struct p15w *w, clockid_t id, uint64_t *ns)
 	return 0;
 }
 
-static int write_all(struct p15w *w, struct iovec *iov, int n)
+/* Write every byte or return -errno (without failing the writer: the caller decides). */
+static int write_raw(struct p15w *w, struct iovec *iov, int n)
 {
 	while (n > 0) {
 		ssize_t r = w->o.writev(w->fd, iov, n);
@@ -100,8 +102,10 @@ static int write_all(struct p15w *w, struct iovec *iov, int n)
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
-			return fail(w, errno);
+			return -(errno ? errno : EIO);
 		}
+		if (r == 0)
+			return -EIO;         /* no progress on a regular file (write(2)): never loop on it */
 		while (n > 0 && (size_t)r >= iov->iov_len) {
 			r -= iov->iov_len;
 			iov++;
@@ -114,6 +118,13 @@ static int write_all(struct p15w *w, struct iovec *iov, int n)
 		}
 	}
 	return 0;
+}
+
+static int write_all(struct p15w *w, struct iovec *iov, int n)
+{
+	int rc = write_raw(w, iov, n);
+
+	return rc ? fail(w, -rc) : 0;
 }
 
 static int write_header(struct p15w *w)
@@ -189,7 +200,9 @@ static int open_segment(struct p15w *w)
 	w->fd = openat(w->dirfd, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0640);
 	if (w->fd < 0)
 		return fail(w, errno);
-	if (fsync(w->dirfd))              /* the new name is durable too (§5) */
+	while ((rc = fsync(w->dirfd)) && errno == EINTR)   /* the new name is durable too (§5) */
+		;                             /* EINTR (fsync(2)): nothing was decided, ask again */
+	if (rc)
 		return fail(w, errno);
 	w->st.dir_fsyncs++;
 	w->st.segments++;
@@ -214,7 +227,11 @@ static int timed_sync(struct p15w *w)
 	int rc;
 
 	clock_gettime(CLOCK_MONOTONIC, &a);
-	rc = fdatasync(w->fd);
+	/* EINTR (fsync(2)) is retried: the call was interrupted before it decided anything. Any other
+	 * error fails the writer: after EIO or ENOSPC the kernel may have dropped the dirty pages and a
+	 * second call can succeed without the data, so the WAL cannot know what reached the disk. */
+	while ((rc = fdatasync(w->fd)) && errno == EINTR)
+		;
 	clock_gettime(CLOCK_MONOTONIC, &b);
 	d = (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ull + (uint64_t)b.tv_nsec - (uint64_t)a.tv_nsec;
 	if (d > w->st.fsync_max_ns)
@@ -316,7 +333,7 @@ int p15w_append(struct p15w *w, unsigned ring, uint32_t count, const void *paylo
 		w->st.rejected_batches++;
 		return -EINVAL;
 	}
-	if (!w->in_open && w->seg_batches > 0 && w->seg_bytes + total > w->o.max_bytes &&
+	if (!w->in_open && !w->hold_rotation && w->seg_batches > 0 && w->seg_bytes + total > w->o.max_bytes &&
 	    (rc = rotate(w, &w->st.rotations_size)))
 		return rc;
 	if (w->seg_bytes + total > w->o.max_bytes)
@@ -332,8 +349,19 @@ int p15w_append(struct p15w *w, unsigned ring, uint32_t count, const void *paylo
 	iov[0].iov_len = sizeof(h);
 	iov[1].iov_base = (void *)payload;
 	iov[1].iov_len = len;
-	if ((rc = write_all(w, iov, 2)))
+	rc = write_raw(w, iov, 2);
+	if (rc == -ENOSPC || rc == -EDQUOT) {
+		/* the disk is full (F-02): take back whatever part of the batch reached the file, so the
+		 * segment still ends at a whole batch, and stay usable. The batch is not written; the
+		 * caller counts it. Its sequence numbers are not used, so the ring's numbering stays
+		 * gapless in the WAL. */
+		if (ftruncate(w->fd, (off_t)w->seg_bytes) || lseek(w->fd, (off_t)w->seg_bytes, SEEK_SET) < 0)
+			return fail(w, errno);
+		w->st.nospace++;
 		return rc;
+	}
+	if (rc)
+		return fail(w, -rc);
 	w->st.next_seq[ring] += count;
 	w->seg_bytes += total;
 	w->seg_batches++;
@@ -354,7 +382,7 @@ int p15w_tick(struct p15w *w)
 		return -EIO;
 	if ((rc = now(w, CLOCK_MONOTONIC, &t)))
 		return rc;
-	if (w->seg_batches > 0 && t - w->opened_ns >= w->o.max_ns)
+	if (w->seg_batches > 0 && !w->hold_rotation && t - w->opened_ns >= w->o.max_ns)
 		return rotate(w, &w->st.rotations_time);
 	if (w->dirty && t - w->last_sync_ns >= w->o.sync_ns) {
 		if (timed_sync(w))
@@ -372,7 +400,7 @@ uint64_t p15w_due_ns(struct p15w *w)
 
 	if (w->failed || now(w, CLOCK_MONOTONIC, &t))
 		return 0;
-	if (w->seg_batches > 0)
+	if (w->seg_batches > 0 && !w->hold_rotation)
 		due = w->opened_ns + w->o.max_ns > t ? w->opened_ns + w->o.max_ns - t : 0;
 	if (w->dirty) {
 		uint64_t s = w->last_sync_ns + w->o.sync_ns > t ? w->last_sync_ns + w->o.sync_ns - t : 0;
@@ -406,6 +434,7 @@ uint64_t p15w_take_fsync_max(struct p15w *w)
 	return m;
 }
 unsigned p15w_segment_index(const struct p15w *w) { return w->seg; }
+void p15w_hold_rotation(struct p15w *w, int hold) { w->hold_rotation = hold; }
 int p15w_fd(const struct p15w *w) { return w->fd; }
 
 /* ---- batch builder ---- */
@@ -629,6 +658,8 @@ int p15w_recover(const char *path, uint64_t *cut, const char **why)
 	while (got < st.st_size) {
 		ssize_t r = pread(fd, buf + got, st.st_size - got, got);
 
+		if (r < 0 && errno == EINTR)
+			continue;
 		if (r <= 0) {
 			rc = r < 0 ? -errno : -EIO;
 			goto out;

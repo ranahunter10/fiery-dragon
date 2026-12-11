@@ -12,6 +12,7 @@
 #include "counters.h"
 #include "drain.h"
 #include "p15_file.h"
+#include "p15_flow.h"
 #include "p15_records.h"
 #include "records.h"
 #include "wal.h"
@@ -95,6 +96,7 @@ static int on_spine(void *ctx, void *data, size_t size)
 	}
 	atomic_fetch_add(&d->run->drained[h->type], 1);
 	atomic_fetch_add(&d->run->spine_seq_next, 1);
+	p15_canary_see(&d->canary, h);
 	return 0;
 }
 
@@ -108,12 +110,17 @@ static int on_bulk(void *ctx, void *data, size_t size)
 	int rc;
 
 	int is_net = size >= sizeof(*h) && h->type == P15_T_NET;
-	int is_file = size >= sizeof(*h) && p15_is_file_type(h->type);
+	int is_flow = size >= sizeof(*h) && (h->type == P15_T_FLOW || h->type == P15_T_FILE);
+	int is_file = size >= sizeof(*h) && p15_is_file_type(h->type) && !is_flow;
 
-	if (p15_rec_check(data, size, &why) || (!is_net && !is_file)) {
-		/* a refused NET record on the NET books; anything else (file identity, or not even a known
-		 * bulk type) on the file books, which own the ring when loaded */
-		atomic_fetch_add(is_net || !d->run->files ? &d->run->net_invalid : &d->run->file_invalid, 1);
+	if (p15_rec_check(data, size, &why) || (!is_net && !is_file && !is_flow)) {
+		/* a refused NET record on the NET books, data flow (FLOW and FILE) on the flow books, any
+		 * other known file type on the file books; an unknown bulk type falls to the file books,
+		 * which own the ring when loaded */
+		_Atomic uint64_t *slot = is_net || !d->run->files ? &d->run->net_invalid
+				       : is_flow		   ? &d->run->flow_invalid
+							   : &d->run->file_invalid;
+		atomic_fetch_add(slot, 1);
 		p15_run_set_state(d->run, P15_RUN_DEGRADED, "a bulk record failed its checks");
 		return 0;
 	}
@@ -122,7 +129,29 @@ static int on_bulk(void *ctx, void *data, size_t size)
 		p15_run_set_state(d->run, P15_RUN_INVALID, "a bulk record had no room in its batch (a drain bug)");
 		return 0;
 	}
-	atomic_fetch_add(is_net ? &d->run->net_drained : &d->run->file_drained, 1);
+	atomic_fetch_add(is_net ? &d->run->net_drained : is_flow ? &d->run->flow_drained : &d->run->file_drained, 1);
+	p15_canary_see(&d->canary, h);
+	return 0;
+}
+
+/* FLOW's ring (ADR-0051 draft): FLOW records only, on the WAL's bulk ring, on the flow books. */
+static int on_flow(void *ctx, void *data, size_t size)
+{
+	struct p15_drain *d = ctx;
+	const struct p15_hdr *h = data;
+	const char *why;
+
+	if (p15_rec_check(data, size, &why) || h->type != P15_T_FLOW) {
+		atomic_fetch_add(&d->run->flow_invalid, 1);
+		p15_run_set_state(d->run, P15_RUN_DEGRADED, "a flow-ring record failed its checks");
+		return 0;
+	}
+	if (put(d, P15W_RING_BULK, data, h->len)) {
+		p15_run_set_state(d->run, P15_RUN_INVALID, "a flow-ring record had no room in its batch (a drain bug)");
+		return 0;
+	}
+	atomic_fetch_add(&d->run->flow_drained, 1);
+	p15_canary_see(&d->canary, h);
 	return 0;
 }
 
@@ -159,6 +188,22 @@ static int read_file_misses(const struct p15_run *r, uint64_t *fentry, uint64_t 
 	return 0;
 }
 
+/* The flow programs' skips, absolute (ADR-0005): the six summed (vfs_read/write/readv/writev and
+ * the two sock tracepoints). A skip is a lost transfer, so it makes the run DEGRADED (writer.c). */
+static int read_flow_misses(const struct p15_run *r, uint64_t *out)
+{
+	*out = 0;
+	for (int i = 0; i < r->n_flow_prog; i++) {
+		uint64_t v = 0;
+		int rc = prog_misses(r->flow_prog_fd[i], &v);
+
+		if (rc)
+			return rc;
+		*out += v;
+	}
+	return 0;
+}
+
 /* Every program's skips, absolute: spine by record type, the network programs summed. */
 static int read_misses(const struct p15_run *r, uint64_t spine[P15_SPINE_TYPES], uint64_t *net)
 {
@@ -181,12 +226,14 @@ static int read_misses(const struct p15_run *r, uint64_t spine[P15_SPINE_TYPES],
 }
 
 int p15_drain_init(struct p15_drain *d, struct p15_run *run, int spine_rb_fd, int ctr_fd, int bulk_rb_fd,
-		   int bulk_ctr_fd, int file_ctr_fd)
+		   int bulk_ctr_fd, int file_ctr_fd, int flow_ctr_fd)
 {
 	memset(d, 0, sizeof(*d));
 	d->run = run;
 	if ((bulk_rb_fd >= 0) != (bulk_ctr_fd >= 0 || file_ctr_fd >= 0))
 		return -EINVAL;                      /* the bulk ring and a counter map of its writers come together */
+	if ((flow_ctr_fd >= 0) != (file_ctr_fd >= 0))
+		return -EINVAL;                      /* the flow counters come with file identity (one object) */
 	d->ncpu = libbpf_num_possible_cpus();   /* the loader sized the counter maps with the same call */
 	if (d->ncpu <= 0)
 		return d->ncpu ? d->ncpu : -EINVAL;
@@ -198,6 +245,8 @@ int p15_drain_init(struct p15_drain *d, struct p15_run *run, int spine_rb_fd, in
 		if (bulk_ctr_fd >= 0 && (rc = p15_counters_map(&d->bulk_ctr, bulk_ctr_fd, d->ncpu)))
 			return rc;
 		if (file_ctr_fd >= 0 && (rc = p15_counters_map(&d->file_ctr, file_ctr_fd, d->ncpu)))
+			return rc;
+		if (flow_ctr_fd >= 0 && (rc = p15_counters_map(&d->flow_ctr, flow_ctr_fd, d->ncpu)))
 			return rc;
 	}
 	d->rb = ring_buffer__new(spine_rb_fd, on_spine, d, NULL);
@@ -235,6 +284,20 @@ int p15_drain_init(struct p15_drain *d, struct p15_run *run, int spine_rb_fd, in
 			run->file_kprobe_missed_base = d->prev_file_kprobe_missed;
 			atomic_store(&run->file_kprobe_missed, d->prev_file_kprobe_missed);
 		}
+		if (flow_ctr_fd >= 0) {
+			int rc = read_map(&d->flow_ctr, d->prev_flow);
+
+			if (!rc)
+				rc = read_flow_misses(run, &d->prev_flow_missed);
+			if (rc)
+				return rc;
+			for (int k = 0; k < P15_CTR_MAX; k++) {
+				run->flowc_base[k] = d->prev_flow[k];
+				atomic_store(&run->flowc[k], d->prev_flow[k]);
+			}
+			run->flow_missed_base = d->prev_flow_missed;
+			atomic_store(&run->flow_missed, d->prev_flow_missed);
+		}
 	}
 	d->prev_read_ns = d->last_poll_ns = p15_boot_ns();
 	/* the self-test's records were consumed by the self-test: the run's books start here */
@@ -266,6 +329,7 @@ void p15_drain_free(struct p15_drain *d)
 	p15_counters_unmap(&d->ctr);
 	p15_counters_unmap(&d->bulk_ctr);
 	p15_counters_unmap(&d->file_ctr);
+	p15_counters_unmap(&d->flow_ctr);
 	d->rb = NULL;
 }
 
@@ -373,6 +437,13 @@ static int after_poll_file(struct p15_drain *d)
 			p15_run_set_state(d->run, P15_RUN_DEGRADED, "file-identity records lost to a full bulk ring");
 	if (km != d->prev_file_kprobe_missed)
 		p15_run_set_state(d->run, P15_RUN_DEGRADED, "file-identity events skipped by the kernel (recursion misses)");
+	/* A full open-file map loses no record, but from then on new open files are unregistered: a
+	 * CLOSE cannot be paired, and identity by open file, which ADR-0015 rule 1 and folding's key
+	 * rest on, is gone for them. One process can fill the map (the design review's F-04), so it is
+	 * a state of the run, not only a count. */
+	if (f[P15_FC_FILE_MAP_FULL] != d->prev_file[P15_FC_FILE_MAP_FULL])
+		p15_run_set_state(d->run, P15_RUN_DEGRADED,
+				  "the open-file map is full: new open files are unregistered (--file-map-entries)");
 	/* a gauge's rows are read one by one, so a delete seen before its insert can wrap it for one
 	 * read: such a value is not a high-water mark */
 	m = atomic_load(&d->run->files_live_max);
@@ -383,6 +454,35 @@ static int after_poll_file(struct p15_drain *d)
 		atomic_store(&d->run->objs_live_max, f[P15_FC_OBJS_LIVE]);
 	memcpy(d->prev_file, f, sizeof(f));
 	d->prev_file_kprobe_missed = km;
+	return 0;
+}
+
+/* The data-flow counters after a poll (ADR-0005): a lost FLOW or FILE, or a skipped flow program,
+ * makes the run DEGRADED, and so does a full open-file map met at a transfer (as at an open:
+ * after_poll_file). START_UNKNOWN and UNREGISTERED are reported, not losses. */
+static int after_poll_flow(struct p15_drain *d)
+{
+	static const int lost[] = { P15_FLC_FLOW_LOST, P15_FLC_FILE_LOST };
+	uint64_t f[P15_CTR_MAX], fm;
+	int rc = read_map(&d->flow_ctr, f);
+
+	if (!rc)
+		rc = read_flow_misses(d->run, &fm);
+	if (rc)
+		return rc;
+	for (int i = 0; i < P15_CTR_MAX; i++)
+		atomic_store(&d->run->flowc[i], f[i]);
+	atomic_store(&d->run->flow_missed, fm);
+	for (size_t i = 0; i < sizeof(lost) / sizeof(lost[0]); i++)
+		if (f[lost[i]] != d->prev_flow[lost[i]])
+			p15_run_set_state(d->run, P15_RUN_DEGRADED, "data-flow records lost to a full bulk ring");
+	if (fm != d->prev_flow_missed)
+		p15_run_set_state(d->run, P15_RUN_DEGRADED, "data-flow events skipped by the kernel (recursion misses)");
+	if (f[P15_FLC_FILE_MAP_FULL] != d->prev_flow[P15_FLC_FILE_MAP_FULL])
+		p15_run_set_state(d->run, P15_RUN_DEGRADED,
+				  "the open-file map is full: new open files are unregistered (--file-map-entries)");
+	memcpy(d->prev_flow, f, sizeof(f));
+	d->prev_flow_missed = fm;
 	return 0;
 }
 
@@ -413,10 +513,18 @@ static int after_poll(struct p15_drain *d)
 		atomic_store(&d->run->bpf[k], now_ctr[k]);
 	if (d->bulk && d->file_ctr.rows && (rc = after_poll_file(d)))
 		return rc;
+	if (d->bulk && d->flow_ctr.rows && (rc = after_poll_flow(d)))
+		return rc;
 	if (d->bulk) {
 		uint64_t f = ring__avail_data_size(d->bulk), bm = atomic_load(&d->run->bulk_fill_max);
 
 		while (f > bm && !atomic_compare_exchange_weak(&d->run->bulk_fill_max, &bm, f))
+			;
+	}
+	if (d->flow) {
+		uint64_t f = ring__avail_data_size(d->flow), fm = atomic_load(&d->run->flow_fill_max);
+
+		while (f > fm && !atomic_compare_exchange_weak(&d->run->flow_fill_max, &fm, f))
 			;
 	}
 	if (d->bulk && d->bulk_ctr.rows) {
@@ -444,15 +552,27 @@ static int after_poll(struct p15_drain *d)
 }
 
 /* Read one ring, never more than its batch has room for. What does not fit stays in the ring, which
- * absorbs the backlog (ADR-0017 layer 2); the kernel side counts a reserve that then fails. */
-static int take(struct p15_drain *d, struct ring *r, unsigned wal_ring)
+ * absorbs the backlog (ADR-0017 layer 2); the kernel side counts a reserve that then fails.
+ * keep > 0 (FLOW's ring): a new batch is taken only while more than keep are free; otherwise the
+ * records wait in their ring (counted in flow_deferred), so a flood of transfers never takes the
+ * batches the spine and the bulk ring need. */
+static int take(struct p15_drain *d, struct ring *r, unsigned wal_ring, uint32_t keep)
 {
 	int total = 0;
 
 	for (;;) {
-		uint32_t room = p15_drain_room(d, wal_ring);
+		uint32_t room;
 		int got;
 
+		if (keep && !(d->open && d->open->ring == wal_ring && d->open->cap - d->open->len >= P15_RECORD_MAX_SIZE) &&
+		    !p15q_may_take(&d->run->q, keep)) {
+			if (ring__avail_data_size(r)) {
+				d->queue_full_now = 1;
+				atomic_fetch_add(&d->run->flow_deferred, 1);
+			}
+			return total;
+		}
+		room = p15_drain_room(d, wal_ring);
 		if (!room) {
 			if (ring__avail_data_size(r))
 				d->queue_full_now = 1;
@@ -467,15 +587,35 @@ static int take(struct p15_drain *d, struct ring *r, unsigned wal_ring)
 	}
 }
 
-/* The spine first: when batches are scarce it gets the next free one. */
+/* The spine first: when batches are scarce it gets the next free one. Then the bulk ring (identity,
+ * NET), then FLOW, which never takes the last flow_keep free batches (ADR-0051 draft, F-01). */
 static int take_all(struct p15_drain *d)
 {
-	int n = d->spine ? take(d, d->spine, P15W_RING_SPINE) : 0, m;
+	int n = d->spine ? take(d, d->spine, P15W_RING_SPINE, 0) : 0, m, f;
 
 	if (n < 0 || !d->bulk)
 		return n;
-	m = take(d, d->bulk, P15W_RING_BULK);
-	return m < 0 ? m : n + m;
+	m = take(d, d->bulk, P15W_RING_BULK, 0);
+	if (m < 0 || !d->flow)
+		return m < 0 ? m : n + m;
+	f = take(d, d->flow, P15W_RING_BULK, d->flow_keep);
+	return f < 0 ? f : n + m + f;
+}
+
+int p15_drain_add_flow(struct p15_drain *d, int flow_rb_fd, uint32_t keep)
+{
+	int rc;
+
+	if (!d->bulk || !d->flow_ctr.rows || d->flow || !keep || keep >= d->run->q.n)
+		return -EINVAL;      /* with file identity, once, and leaving FLOW at least one batch */
+	rc = ring_buffer__add(d->rb, flow_rb_fd, on_flow, d);
+	if (rc)
+		return rc;
+	d->flow = ring_buffer__ring(d->rb, 2);
+	if (!d->flow)
+		return -errno ? -errno : -EINVAL;
+	d->flow_keep = keep;
+	return 0;
 }
 
 int p15_poll_next(int cur_ms, int took, int queue_full, int max_ms)
@@ -489,21 +629,33 @@ int p15_poll_next(int cur_ms, int took, int queue_full, int max_ms)
 
 int p15_drain_poll(struct p15_drain *d, int timeout_ms)
 {
-	struct epoll_event ev[2];
+	struct epoll_event ev[3];
 	int n;
 
 	d->queue_full_now = 0;
 	/* Wait only: ring_buffer__poll would read the rings itself, without asking for room. Below the
 	 * high-water mark records don't wake us (ADR-0020 rule 2), so the rings are read after every wait. */
-	n = epoll_wait(ring_buffer__epoll_fd(d->rb), ev, 2, timeout_ms);
-	if (n < 0 && errno != EINTR)
-		return -errno;
+	{
+		uint64_t t0 = p15_mono_ns(), slept;
+
+		n = epoll_wait(ring_buffer__epoll_fd(d->rb), ev, 3, timeout_ms);
+		if (n < 0 && errno != EINTR)
+			return -errno;
+		slept = p15_mono_ns() - t0;
+		if (n == 0 && timeout_ms > 0 && slept > (uint64_t)timeout_ms * 1000000ull)
+			p15_canary_oversleep(&d->canary, slept - (uint64_t)timeout_ms * 1000000ull);
+	}
 	n = take_all(d);
 	note_poll_gap(d, p15_boot_ns());
 	if (n < 0)
 		return n;
 	d->last_taken = n;
 	n = after_poll(d);
+	/* After after_poll, so the canary judges the file counters this poll read: before it, the open
+	 * session's and the file free's runs were seen one poll late (with a 1.5 s drain pause, 1.5 s
+	 * late, which pushed case 23's only verdict past the end of its run). The rings count as empty
+	 * for the canary only when this poll took nothing and left nothing behind. */
+	p15_canary_tick(&d->canary, p15_mono_ns(), d->last_taken || d->queue_full_now);
 	if (d->queue_full_now)
 		usleep(1000);               /* the writer is behind: let it release batches (counted in q.full) */
 	return n;

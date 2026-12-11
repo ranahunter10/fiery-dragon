@@ -14,7 +14,7 @@
 #define P15_LEN_UNKNOWN 0xFFFFFFFFu
 
 /* sha256 of every layout's hash (schema/gen/gen.py schema_hash): the WAL header's schema.hash */
-#define P15_SCHEMA_HASH "fb2f57700dbd9205da294f1bec00c8c62596ae0c7f5f44a0ab1226e9ebb1813d"
+#define P15_SCHEMA_HASH "da7219110a326d0b2fecb5415c76d193928e539072b807ea720adacbc4aa65a6"
 
 #define P15_F_TRUNCATED (1u << 0)   /* at least one variable-length field was cut at its maximum; see its _full and _len */
 #define P15_F_READ_FAILED (1u << 1)   /* a kernel or user memory read for this record failed; the affected field is empty or zero, and the failure is counted */
@@ -34,6 +34,18 @@
 #define P15_FF_PEEK (1u << 10)   /* FLOW of kind RECV: the receive had MSG_PEEK, so the data stayed queued (ADR-0005 rule 2); part of the aggregate's key */
 #define P15_FF_VECTORED (1u << 11)   /* FLOW of kind READ or WRITE: the transfer was vfs_readv or vfs_writev; part of the aggregate's key */
 #define P15_FF_START_UNKNOWN (1u << 12)   /* FLOW of kind READ or WRITE: the first event's start time was not kept, so first_ts is that event's end (counted in FLOW_STATS) */
+
+/* CANARY_MISS_KIND (CANARY_MISS.kind): what the self-check found (ADR-0019 G4.4) */
+#define P15_CANARY_MISS_KIND_RECORD 1   /* a canary: something it had to cause was not seen; want and seen say what */
+#define P15_CANARY_MISS_KIND_LATE 2   /* a canary: everything was seen, late_ms after its 1 s deadline (the pipeline stood still) */
+#define P15_CANARY_MISS_KIND_LINK 3   /* one of p15d's links is gone or is no longer the link it attached; link_index and link_name say which */
+#define P15_CANARY_MISS_KIND_MAX 3
+
+/* WAL_SPACE_LEVEL (WAL_SPACE.level): what the WAL's free-space guard lets through (daemon/space.h) */
+#define P15_WAL_SPACE_LEVEL_OK 1   /* every ring is written (daemon/space.h level 0) */
+#define P15_WAL_SPACE_LEVEL_SHED_BULK 2   /* free space is below low: the bulk ring (NET, file identity, data flow) is shed (level 1) */
+#define P15_WAL_SPACE_LEVEL_SHED_ALL 3   /* free space is below the reserve: the spine is shed too; only the daemon ring is written (level 2) */
+#define P15_WAL_SPACE_LEVEL_MAX 3
 
 /* FLOW_KIND (FLOW.kind): the transfer's direction and hook family (ADR-0005 rule 2) */
 #define P15_FLOW_KIND_READ 1   /* vfs_read, vfs_readv: object -> process */
@@ -78,6 +90,11 @@ enum p15_type {
 	P15_T_SNAP_DONE = 38,
 	P15_T_FD = 39,
 	P15_T_FILE_STATS = 40,
+	P15_T_FLOW_STATS = 41,
+	P15_T_SELF_STATS = 42,
+	P15_T_CANARY_MISS = 43,
+	P15_T_WAL_SPACE = 44,
+	P15_T_FLOW_RING = 45,
 };
 
 /* Common header of every record, 32 bytes (ADR-0008). */
@@ -1121,7 +1138,7 @@ P15_ASSERT(P15_OFFSETOF(struct p15_close_v1, f_mode) == 52, "p15_close_v1.f_mode
 
 #define P15_CLOSE_V1_MAX_SIZE 56
 
-/* FILE v1 (OPEN): An open file first seen at its first transfer (ADR-0015 rule 5): one that never reached security_file_open (a pseudo file from alloc_file_pseudo: pipes, sockets, memfds, anonymous inodes) and was not in the snapshot, or a regular file whose open capture missed. Written once per open-file id, before the FLOW that found it, by the program that found it. The header names that task. */
+/* FILE v1 (OPEN): An open file first seen at its first transfer (ADR-0015 rule 5): one that never reached security_file_open (a pseudo file from alloc_file_pseudo: pipes, sockets, memfds, anonymous inodes) and was not in the snapshot, or a regular file whose open capture missed. Written once per open-file id by the program that registered the open file, before that program's FLOW; another thread's FLOW on the same file can reach the ring first, so a reader joins by fid, not by order. If it is lost to a full ring the registration is undone and the next transfer writes it. The header names the task that registered it. */
 struct p15_file_v1 {
 	struct p15_hdr h;
 	__u64 fid;
@@ -1153,6 +1170,41 @@ P15_ASSERT(P15_OFFSETOF(struct p15_file_v1, _pad) == 76, "p15_file_v1._pad offse
 #define P15_FILE_V1_MAX_SIZE 184
 #define P15_FILE_V1_FACTS_MAX 40
 #define P15_FILE_V1_NAME_MAX 63
+
+/* FILE v2 (OPEN): An open file first seen at its first transfer (ADR-0015 rule 5): one that never reached security_file_open (a pseudo file from alloc_file_pseudo: pipes, sockets, memfds, anonymous inodes) and was not in the snapshot, or a regular file whose open capture missed. Written once per open-file id by the program that registered the open file, before that program's FLOW; another thread's FLOW on the same file can reach the ring first, so a reader joins by fid, not by order. If it is lost to a full ring the registration is undone and the next transfer writes it. The header names the task that registered it. v2 adds the socket cookie, which joins a socket's file object to its NET records exactly (ADR-0032). */
+struct p15_file_v2 {
+	struct p15_hdr h;
+	__u64 fid;
+	__u64 obj;
+	__u64 sock_cookie;
+	__u32 fflags;
+	__u32 f_flags;
+	__u32 f_mode;
+	__u32 seen;
+	__u32 facts_full;   /* generated */
+	__u32 name_full;   /* generated */
+	__u16 facts_len;   /* generated */
+	__u16 name_len;   /* generated */
+	char _pad[4];   /* generated */
+} __attribute__((aligned(8)));
+P15_ASSERT(sizeof(struct p15_file_v2) == 88, "p15_file_v2 size");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, h) == 0, "p15_file_v2.h offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, fid) == 32, "p15_file_v2.fid offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, obj) == 40, "p15_file_v2.obj offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, sock_cookie) == 48, "p15_file_v2.sock_cookie offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, fflags) == 56, "p15_file_v2.fflags offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, f_flags) == 60, "p15_file_v2.f_flags offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, f_mode) == 64, "p15_file_v2.f_mode offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, seen) == 68, "p15_file_v2.seen offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, facts_full) == 72, "p15_file_v2.facts_full offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, name_full) == 76, "p15_file_v2.name_full offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, facts_len) == 80, "p15_file_v2.facts_len offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, name_len) == 82, "p15_file_v2.name_len offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_v2, _pad) == 84, "p15_file_v2._pad offset");
+
+#define P15_FILE_V2_MAX_SIZE 192
+#define P15_FILE_V2_FACTS_MAX 40
+#define P15_FILE_V2_NAME_MAX 63
 
 /* FD v1 (MARKER): One open descriptor of a thread-group leader in a process snapshot (ADR-0015 rule 7): the files already open when capture began, standard streams included, and again in every segment's opening snapshot. The header names the descriptor's process (ADR-0009). It carries the object's facts always (decision 19.2), so a segment can be read alone. */
 struct p15_fd_v1 {
@@ -1409,6 +1461,346 @@ P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v2, obj_map_entries) == 452, "p15_
 
 #define P15_FILE_STATS_V2_MAX_SIZE 456
 
+/* FILE_STATS v3 (STATS): The file-identity programs' health, written with every STATS record (ADR-0015, STATE decision 19): the counters of bpf/include/p15_file.h since the run's start (version 2: the session return's walk and BACKING, ADR-0029; version 3: the session's opens in flight at the end), their books' drain side, the maps' fill and the kernel's skips. The books close as p15_file.h states; a lost OPEN, BACKING, CLOSE or session record, or a skipped session or free, makes the run DEGRADED. */
+struct p15_file_stats_v3 {
+	struct p15_hdr h;
+	__u64 fentry_run;
+	__u64 fentry_no_inode;
+	__u64 open_emitted;
+	__u64 open_lost;
+	__u64 open_full_size;
+	__u64 open_truncated;
+	__u64 open_path_error;
+	__u64 backing_emitted;
+	__u64 backing_lost;
+	__u64 backing_user_unread;
+	__u64 session_entry;
+	__u64 session_no_inode;
+	__u64 session_return;
+	__u64 session_common;
+	__u64 missing_emitted;
+	__u64 missing_lost;
+	__u64 verdict_emitted;
+	__u64 verdict_lost;
+	__u64 session_no_cookie;
+	__u64 session_no_entry;
+	__u64 free_run;
+	__u64 close_emitted;
+	__u64 close_lost;
+	__u64 free_unregistered;
+	__u64 inode_free_run;
+	__u64 inode_free_hit;
+	__u64 file_map_full;
+	__u64 obj_map_full;
+	__u64 file_stale;
+	__u64 obj_stale;
+	__u64 file_race;
+	__u64 obj_race;
+	__u64 facts_dup;
+	__u64 subvol_unknown;
+	__u64 kthread_open;
+	__u64 walked;
+	__u64 walk_raced;
+	__u64 walk_truncated;
+	__u64 walk_unnamed;
+	__u64 ret_backing;
+	__u64 ret_backing_emitted;
+	__u64 ret_backing_lost;
+	__u64 ret_backing_verdict_emitted;
+	__u64 ret_backing_verdict_lost;
+	__u64 files_live;
+	__u64 objs_live;
+	__u64 files_live_max;
+	__u64 objs_live_max;
+	__u64 file_drained;
+	__u64 file_invalid;
+	__u64 fentry_missed;
+	__u64 kprobe_missed;
+	__u32 file_map_entries;
+	__u32 obj_map_entries;
+	__u64 session_gated;
+	__u64 session_noslot_entry;
+	__u64 session_noslot_return;
+	__u64 session_open_at_end;
+	__u64 session_returned_after_count;
+	__u64 session_claim_race;
+	__u64 session_reentered;
+} __attribute__((aligned(8)));
+P15_ASSERT(sizeof(struct p15_file_stats_v3) == 512, "p15_file_stats_v3 size");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, h) == 0, "p15_file_stats_v3.h offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, fentry_run) == 32, "p15_file_stats_v3.fentry_run offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, fentry_no_inode) == 40, "p15_file_stats_v3.fentry_no_inode offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, open_emitted) == 48, "p15_file_stats_v3.open_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, open_lost) == 56, "p15_file_stats_v3.open_lost offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, open_full_size) == 64, "p15_file_stats_v3.open_full_size offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, open_truncated) == 72, "p15_file_stats_v3.open_truncated offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, open_path_error) == 80, "p15_file_stats_v3.open_path_error offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, backing_emitted) == 88, "p15_file_stats_v3.backing_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, backing_lost) == 96, "p15_file_stats_v3.backing_lost offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, backing_user_unread) == 104, "p15_file_stats_v3.backing_user_unread offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_entry) == 112, "p15_file_stats_v3.session_entry offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_no_inode) == 120, "p15_file_stats_v3.session_no_inode offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_return) == 128, "p15_file_stats_v3.session_return offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_common) == 136, "p15_file_stats_v3.session_common offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, missing_emitted) == 144, "p15_file_stats_v3.missing_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, missing_lost) == 152, "p15_file_stats_v3.missing_lost offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, verdict_emitted) == 160, "p15_file_stats_v3.verdict_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, verdict_lost) == 168, "p15_file_stats_v3.verdict_lost offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_no_cookie) == 176, "p15_file_stats_v3.session_no_cookie offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_no_entry) == 184, "p15_file_stats_v3.session_no_entry offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, free_run) == 192, "p15_file_stats_v3.free_run offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, close_emitted) == 200, "p15_file_stats_v3.close_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, close_lost) == 208, "p15_file_stats_v3.close_lost offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, free_unregistered) == 216, "p15_file_stats_v3.free_unregistered offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, inode_free_run) == 224, "p15_file_stats_v3.inode_free_run offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, inode_free_hit) == 232, "p15_file_stats_v3.inode_free_hit offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, file_map_full) == 240, "p15_file_stats_v3.file_map_full offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, obj_map_full) == 248, "p15_file_stats_v3.obj_map_full offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, file_stale) == 256, "p15_file_stats_v3.file_stale offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, obj_stale) == 264, "p15_file_stats_v3.obj_stale offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, file_race) == 272, "p15_file_stats_v3.file_race offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, obj_race) == 280, "p15_file_stats_v3.obj_race offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, facts_dup) == 288, "p15_file_stats_v3.facts_dup offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, subvol_unknown) == 296, "p15_file_stats_v3.subvol_unknown offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, kthread_open) == 304, "p15_file_stats_v3.kthread_open offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, walked) == 312, "p15_file_stats_v3.walked offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, walk_raced) == 320, "p15_file_stats_v3.walk_raced offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, walk_truncated) == 328, "p15_file_stats_v3.walk_truncated offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, walk_unnamed) == 336, "p15_file_stats_v3.walk_unnamed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, ret_backing) == 344, "p15_file_stats_v3.ret_backing offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, ret_backing_emitted) == 352, "p15_file_stats_v3.ret_backing_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, ret_backing_lost) == 360, "p15_file_stats_v3.ret_backing_lost offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, ret_backing_verdict_emitted) == 368, "p15_file_stats_v3.ret_backing_verdict_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, ret_backing_verdict_lost) == 376, "p15_file_stats_v3.ret_backing_verdict_lost offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, files_live) == 384, "p15_file_stats_v3.files_live offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, objs_live) == 392, "p15_file_stats_v3.objs_live offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, files_live_max) == 400, "p15_file_stats_v3.files_live_max offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, objs_live_max) == 408, "p15_file_stats_v3.objs_live_max offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, file_drained) == 416, "p15_file_stats_v3.file_drained offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, file_invalid) == 424, "p15_file_stats_v3.file_invalid offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, fentry_missed) == 432, "p15_file_stats_v3.fentry_missed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, kprobe_missed) == 440, "p15_file_stats_v3.kprobe_missed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, file_map_entries) == 448, "p15_file_stats_v3.file_map_entries offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, obj_map_entries) == 452, "p15_file_stats_v3.obj_map_entries offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_gated) == 456, "p15_file_stats_v3.session_gated offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_noslot_entry) == 464, "p15_file_stats_v3.session_noslot_entry offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_noslot_return) == 472, "p15_file_stats_v3.session_noslot_return offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_open_at_end) == 480, "p15_file_stats_v3.session_open_at_end offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_returned_after_count) == 488, "p15_file_stats_v3.session_returned_after_count offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_claim_race) == 496, "p15_file_stats_v3.session_claim_race offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, session_reentered) == 504, "p15_file_stats_v3.session_reentered offset");
+
+#define P15_FILE_STATS_V3_MAX_SIZE 512
+
+/* FLOW_STATS v1 (STATS): The data-flow programs' health (ADR-0005, STATE decisions 18 and 47), written with every STATS record: the counters of bpf/include/p15_flow.h since the run's start, their books' drain side, and the kernel's skips. The books close as p15_flow.h states (B1 to B5); a lost FLOW or FILE, or a skipped flow program, makes the run DEGRADED. */
+struct p15_flow_stats_v1 {
+	struct p15_hdr h;
+	__u64 sess_entry;
+	__u64 sess_return;
+	__u64 v_excl_self;
+	__u64 v_excl_kthread;
+	__u64 v_owned_by_sock;
+	__u64 v_empty;
+	__u64 v_failed;
+	__u64 v_no_inode;
+	__u64 v_attempt;
+	__u64 sock_seen;
+	__u64 s_excl_self;
+	__u64 s_excl_kthread;
+	__u64 s_no_file;
+	__u64 s_empty;
+	__u64 s_failed;
+	__u64 s_no_inode;
+	__u64 s_attempt;
+	__u64 read_emitted;
+	__u64 write_emitted;
+	__u64 send_emitted;
+	__u64 recv_emitted;
+	__u64 flow_lost;
+	__u64 start_unknown;
+	__u64 unregistered;
+	__u64 file_emitted;
+	__u64 file_lost;
+	__u64 file_map_full;
+	__u64 v_gated;
+	__u64 v_no_slot_entry;
+	__u64 v_no_slot_return;
+	__u64 open_at_end;
+	__u64 returned_after_count;
+	__u64 v_release_failed;
+	__u64 v_entry_while_open;
+	__u64 v_claim_race;
+	__u64 v_release_none;
+	__u64 flow_drained;
+	__u64 flow_invalid;
+	__u64 flow_missed;
+} __attribute__((aligned(8)));
+P15_ASSERT(sizeof(struct p15_flow_stats_v1) == 344, "p15_flow_stats_v1 size");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, h) == 0, "p15_flow_stats_v1.h offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, sess_entry) == 32, "p15_flow_stats_v1.sess_entry offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, sess_return) == 40, "p15_flow_stats_v1.sess_return offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_excl_self) == 48, "p15_flow_stats_v1.v_excl_self offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_excl_kthread) == 56, "p15_flow_stats_v1.v_excl_kthread offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_owned_by_sock) == 64, "p15_flow_stats_v1.v_owned_by_sock offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_empty) == 72, "p15_flow_stats_v1.v_empty offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_failed) == 80, "p15_flow_stats_v1.v_failed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_no_inode) == 88, "p15_flow_stats_v1.v_no_inode offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_attempt) == 96, "p15_flow_stats_v1.v_attempt offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, sock_seen) == 104, "p15_flow_stats_v1.sock_seen offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, s_excl_self) == 112, "p15_flow_stats_v1.s_excl_self offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, s_excl_kthread) == 120, "p15_flow_stats_v1.s_excl_kthread offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, s_no_file) == 128, "p15_flow_stats_v1.s_no_file offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, s_empty) == 136, "p15_flow_stats_v1.s_empty offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, s_failed) == 144, "p15_flow_stats_v1.s_failed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, s_no_inode) == 152, "p15_flow_stats_v1.s_no_inode offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, s_attempt) == 160, "p15_flow_stats_v1.s_attempt offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, read_emitted) == 168, "p15_flow_stats_v1.read_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, write_emitted) == 176, "p15_flow_stats_v1.write_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, send_emitted) == 184, "p15_flow_stats_v1.send_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, recv_emitted) == 192, "p15_flow_stats_v1.recv_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, flow_lost) == 200, "p15_flow_stats_v1.flow_lost offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, start_unknown) == 208, "p15_flow_stats_v1.start_unknown offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, unregistered) == 216, "p15_flow_stats_v1.unregistered offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, file_emitted) == 224, "p15_flow_stats_v1.file_emitted offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, file_lost) == 232, "p15_flow_stats_v1.file_lost offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, file_map_full) == 240, "p15_flow_stats_v1.file_map_full offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_gated) == 248, "p15_flow_stats_v1.v_gated offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_no_slot_entry) == 256, "p15_flow_stats_v1.v_no_slot_entry offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_no_slot_return) == 264, "p15_flow_stats_v1.v_no_slot_return offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, open_at_end) == 272, "p15_flow_stats_v1.open_at_end offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, returned_after_count) == 280, "p15_flow_stats_v1.returned_after_count offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_release_failed) == 288, "p15_flow_stats_v1.v_release_failed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_entry_while_open) == 296, "p15_flow_stats_v1.v_entry_while_open offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_claim_race) == 304, "p15_flow_stats_v1.v_claim_race offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, v_release_none) == 312, "p15_flow_stats_v1.v_release_none offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, flow_drained) == 320, "p15_flow_stats_v1.flow_drained offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, flow_invalid) == 328, "p15_flow_stats_v1.flow_invalid offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_stats_v1, flow_missed) == 336, "p15_flow_stats_v1.flow_missed offset");
+
+#define P15_FLOW_STATS_V1_MAX_SIZE 344
+
+/* SELF_STATS v1 (STATS): p15d watching itself (ADR-0019 G4.4; daemon/canary.h, daemon/selfcheck.h), written with every STATS record while the canary is on or p15d has links to check: the canary's counts and the link check's. A reader that sees canary_runs stand still for longer than canary_interval_s knows the canary itself stopped. */
+struct p15_self_stats_v1 {
+	struct p15_hdr h;
+	__u64 canary_runs;
+	__u64 canary_missed;
+	__u64 canary_late;
+	__u64 canary_spawn_failed;
+	__u64 canary_exec_failed;
+	__u64 canary_unfinished;
+	__u64 canary_stalled;
+	__u64 link_checks;
+	__u64 links_missing;
+	__u32 links;
+	__u32 canary_interval_s;
+	__u32 canary_want;
+	char _pad[4];   /* generated */
+} __attribute__((aligned(8)));
+P15_ASSERT(sizeof(struct p15_self_stats_v1) == 120, "p15_self_stats_v1 size");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, h) == 0, "p15_self_stats_v1.h offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, canary_runs) == 32, "p15_self_stats_v1.canary_runs offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, canary_missed) == 40, "p15_self_stats_v1.canary_missed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, canary_late) == 48, "p15_self_stats_v1.canary_late offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, canary_spawn_failed) == 56, "p15_self_stats_v1.canary_spawn_failed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, canary_exec_failed) == 64, "p15_self_stats_v1.canary_exec_failed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, canary_unfinished) == 72, "p15_self_stats_v1.canary_unfinished offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, canary_stalled) == 80, "p15_self_stats_v1.canary_stalled offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, link_checks) == 88, "p15_self_stats_v1.link_checks offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, links_missing) == 96, "p15_self_stats_v1.links_missing offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, links) == 104, "p15_self_stats_v1.links offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, canary_interval_s) == 108, "p15_self_stats_v1.canary_interval_s offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, canary_want) == 112, "p15_self_stats_v1.canary_want offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_self_stats_v1, _pad) == 116, "p15_self_stats_v1._pad offset");
+
+#define P15_SELF_STATS_V1_MAX_SIZE 120
+
+/* CANARY_MISS v1 (STATS): The self-check found capture blind, late or changed (ADR-0019 G4.4): one record per failed canary seen at a stats tick (n > 1 when several failed within one tick: the fields are the last one's) and one per link found gone. Each also raises a counter in SELF_STATS, logs an error and makes the run DEGRADED. */
+struct p15_canary_miss_v1 {
+	struct p15_hdr h;
+	__u64 canary_n;
+	__u64 spawn_ts;
+	__u32 kind;
+	__u32 n;
+	__u32 canary_pid;
+	__u32 want;
+	__u32 seen;
+	__u32 late_ms;
+	__u32 link_index;
+	__u32 link_err;
+	char link_name[32];
+} __attribute__((aligned(8)));
+P15_ASSERT(sizeof(struct p15_canary_miss_v1) == 112, "p15_canary_miss_v1 size");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, h) == 0, "p15_canary_miss_v1.h offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, canary_n) == 32, "p15_canary_miss_v1.canary_n offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, spawn_ts) == 40, "p15_canary_miss_v1.spawn_ts offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, kind) == 48, "p15_canary_miss_v1.kind offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, n) == 52, "p15_canary_miss_v1.n offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, canary_pid) == 56, "p15_canary_miss_v1.canary_pid offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, want) == 60, "p15_canary_miss_v1.want offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, seen) == 64, "p15_canary_miss_v1.seen offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, late_ms) == 68, "p15_canary_miss_v1.late_ms offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, link_index) == 72, "p15_canary_miss_v1.link_index offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, link_err) == 76, "p15_canary_miss_v1.link_err offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_canary_miss_v1, link_name) == 80, "p15_canary_miss_v1.link_name offset");
+
+#define P15_CANARY_MISS_V1_MAX_SIZE 112
+
+/* WAL_SPACE v1 (STATS): The WAL's free-space guard (the design review's F-02; daemon/space.h): written when its level changes, and with every STATS record while records are being shed or have been. The counts are cumulative. A shed record is counted in the run's books, so they still close; the run is DEGRADED from the first one. */
+struct p15_wal_space_v1 {
+	struct p15_hdr h;
+	__u64 avail_bytes;
+	__u64 total_bytes;
+	__u64 low_bytes;
+	__u64 reserve_bytes;
+	__u64 spine_shed;
+	__u64 bulk_shed;
+	__u64 daemon_shed;
+	__u64 nospace;
+	__u64 refresh_errors;
+	__u64 fork_shed;
+	__u64 exit_shed;
+	__u32 level;
+	__u32 transitions;
+} __attribute__((aligned(8)));
+P15_ASSERT(sizeof(struct p15_wal_space_v1) == 128, "p15_wal_space_v1 size");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, h) == 0, "p15_wal_space_v1.h offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, avail_bytes) == 32, "p15_wal_space_v1.avail_bytes offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, total_bytes) == 40, "p15_wal_space_v1.total_bytes offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, low_bytes) == 48, "p15_wal_space_v1.low_bytes offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, reserve_bytes) == 56, "p15_wal_space_v1.reserve_bytes offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, spine_shed) == 64, "p15_wal_space_v1.spine_shed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, bulk_shed) == 72, "p15_wal_space_v1.bulk_shed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, daemon_shed) == 80, "p15_wal_space_v1.daemon_shed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, nospace) == 88, "p15_wal_space_v1.nospace offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, refresh_errors) == 96, "p15_wal_space_v1.refresh_errors offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, fork_shed) == 104, "p15_wal_space_v1.fork_shed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, exit_shed) == 112, "p15_wal_space_v1.exit_shed offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, level) == 120, "p15_wal_space_v1.level offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_wal_space_v1, transitions) == 124, "p15_wal_space_v1.transitions offset");
+
+#define P15_WAL_SPACE_V1_MAX_SIZE 128
+
+/* FLOW_RING v1 (STATS): FLOW's own kernel ring (ADR-0051 draft; the design review's F-01), written with every FLOW_STATS while the flow programs are attached. FLOWs go to this ring and identity and NET stay on the bulk ring, so a flood of transfers loses FLOWs (flow_lost in FLOW_STATS), not other records. p15d drains this ring last and never into its last keep_batches free batches; a poll that left FLOWs waiting for that reason counts in deferred. In the WAL, FLOW records are on the bulk ring as before. */
+struct p15_flow_ring_v1 {
+	struct p15_hdr h;
+	__u64 ring_bytes;
+	__u64 fill_max;
+	__u64 deferred;
+	__u64 queue_full;
+	__u32 keep_batches;
+	__u32 queue_batches;
+} __attribute__((aligned(8)));
+P15_ASSERT(sizeof(struct p15_flow_ring_v1) == 72, "p15_flow_ring_v1 size");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_ring_v1, h) == 0, "p15_flow_ring_v1.h offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_ring_v1, ring_bytes) == 32, "p15_flow_ring_v1.ring_bytes offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_ring_v1, fill_max) == 40, "p15_flow_ring_v1.fill_max offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_ring_v1, deferred) == 48, "p15_flow_ring_v1.deferred offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_ring_v1, queue_full) == 56, "p15_flow_ring_v1.queue_full offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_ring_v1, keep_batches) == 64, "p15_flow_ring_v1.keep_batches offset");
+P15_ASSERT(P15_OFFSETOF(struct p15_flow_ring_v1, queue_batches) == 68, "p15_flow_ring_v1.queue_batches offset");
+
+#define P15_FLOW_RING_V1_MAX_SIZE 72
+
 /* FLOW v1 (FLOW): Data moved between a process and an object through one open file (ADR-0005 rule 8): one transfer, or an aggregate of transfers with the same key that Xu's checks let fold (step 2c). The header names the thread of the first event (its tgid, tid and start_ns), not necessarily the task that wrote the record; its ts_ns is when the record was written, so records stay in ring order and the reader sorts by first_ts. An aggregate pending when its open file is freed travels in CLOSE (step 2c), not here. */
 struct p15_flow_v1 {
 	struct p15_hdr h;
@@ -1502,19 +1894,34 @@ P15_ASSERT(P15_OFFSETOF(struct p15_flow_v1, _pad) == 90, "p15_flow_v1._pad offse
 #define P15_CLOSE_VERSION 1
 #define p15_close p15_close_v1
 #define P15_CLOSE_MAX_SIZE P15_CLOSE_V1_MAX_SIZE
-#define P15_FILE_VERSION 1
-#define p15_file p15_file_v1
-#define P15_FILE_MAX_SIZE P15_FILE_V1_MAX_SIZE
-#define P15_FILE_FACTS_MAX P15_FILE_V1_FACTS_MAX
-#define P15_FILE_NAME_MAX P15_FILE_V1_NAME_MAX
+#define P15_FILE_VERSION 2
+#define p15_file p15_file_v2
+#define P15_FILE_MAX_SIZE P15_FILE_V2_MAX_SIZE
+#define P15_FILE_FACTS_MAX P15_FILE_V2_FACTS_MAX
+#define P15_FILE_NAME_MAX P15_FILE_V2_NAME_MAX
 #define P15_FD_VERSION 1
 #define p15_fd p15_fd_v1
 #define P15_FD_MAX_SIZE P15_FD_V1_MAX_SIZE
 #define P15_FD_FACTS_MAX P15_FD_V1_FACTS_MAX
 #define P15_FD_PATH_MAX P15_FD_V1_PATH_MAX
-#define P15_FILE_STATS_VERSION 2
-#define p15_file_stats p15_file_stats_v2
-#define P15_FILE_STATS_MAX_SIZE P15_FILE_STATS_V2_MAX_SIZE
+#define P15_FILE_STATS_VERSION 3
+#define p15_file_stats p15_file_stats_v3
+#define P15_FILE_STATS_MAX_SIZE P15_FILE_STATS_V3_MAX_SIZE
+#define P15_FLOW_STATS_VERSION 1
+#define p15_flow_stats p15_flow_stats_v1
+#define P15_FLOW_STATS_MAX_SIZE P15_FLOW_STATS_V1_MAX_SIZE
+#define P15_SELF_STATS_VERSION 1
+#define p15_self_stats p15_self_stats_v1
+#define P15_SELF_STATS_MAX_SIZE P15_SELF_STATS_V1_MAX_SIZE
+#define P15_CANARY_MISS_VERSION 1
+#define p15_canary_miss p15_canary_miss_v1
+#define P15_CANARY_MISS_MAX_SIZE P15_CANARY_MISS_V1_MAX_SIZE
+#define P15_WAL_SPACE_VERSION 1
+#define p15_wal_space p15_wal_space_v1
+#define P15_WAL_SPACE_MAX_SIZE P15_WAL_SPACE_V1_MAX_SIZE
+#define P15_FLOW_RING_VERSION 1
+#define p15_flow_ring p15_flow_ring_v1
+#define P15_FLOW_RING_MAX_SIZE P15_FLOW_RING_V1_MAX_SIZE
 #define P15_FLOW_VERSION 1
 #define p15_flow p15_flow_v1
 #define P15_FLOW_MAX_SIZE P15_FLOW_V1_MAX_SIZE

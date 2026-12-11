@@ -16,9 +16,11 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-UNIT = ("make -s build/test_queue build/test_config build/test_run build/test_counters && build/test_queue && "
-        "build/test_config && build/test_run && build/test_counters")
-IT = "make -s build/p15d build/p15w-inspect && daemon/tests/it_p15d.sh build"
+UNIT = ("make -s build/test_queue build/test_config build/test_run build/test_counters build/test_canary && build/test_queue && "
+        "build/test_config && build/test_run && build/test_counters && build/test_canary 2>/dev/null")
+IT = "make -s build/p15d build/p15w-inspect build/test_open_iter && daemon/tests/it_p15d.sh build"
+SPACE = "make -s build/test_space && build/test_space"
+WAL = "make -s build/test_wal && build/test_wal"
 
 M = [
     # counters (ADR-0026): the row sum, configure and verify; the drain's mapped read; the loader;
@@ -35,8 +37,8 @@ M = [
     ("drain.c", "\tp15_counters_sum(c, sum);\n\treturn 0;", "\t(void)c;\n\tmemset(sum, 0, sizeof(uint64_t) * P15_CTR_MAX);\n\treturn 0;", IT),
     ("loader.c", "if (l->ncpu <= 0 || p15_counters_configure(l->spine->maps.spine_counters, &l->spine->rodata->spine_counters_ncpu,\n\t\t\t\t\t\t   l->ncpu)) {",
      "if (l->ncpu <= 0) {", IT),
-    ("p15d.c", '\tcode = p15_snapshot_init(&snap, &run, err, sizeof(err));\n\tif (code) {\n\t\tlogline("error", "load", err);\n\t\tp15_snapshot_free(&snap);\n\t\treturn code;\n\t}\n\t{\n\t\tstruct p15_loader_opts lo = {\n\t\t\t.spine_ring_bytes = run.spine_ring_bytes, .bulk_ring_bytes = run.bulk_ring_bytes, .net = run.net,\n\t\t\t.files = run.files, .test_no_path_fentry = run.cfg.test_no_path_fentry,\n\t\t\t.file_map_entries = run.cfg.file_map_entries, .obj_map_entries = run.cfg.obj_map_entries,\n\t\t};\n\n\t\tcode = p15_loader_start(&ld, &lo, err, sizeof(err));\n\t}\n\tif (code) {\n\t\tlogline("error", "load", err);\n\t\tp15_loader_free(&ld);\n\t\tp15_snapshot_free(&snap);\n\t\treturn code;\n\t}\n\trun.start_ns = ld.daemon_start_ns;\n',
-     '\t{\n\t\tstruct p15_loader_opts lo = {\n\t\t\t.spine_ring_bytes = run.spine_ring_bytes, .bulk_ring_bytes = run.bulk_ring_bytes, .net = run.net,\n\t\t\t.files = run.files, .test_no_path_fentry = run.cfg.test_no_path_fentry,\n\t\t\t.file_map_entries = run.cfg.file_map_entries, .obj_map_entries = run.cfg.obj_map_entries,\n\t\t};\n\n\t\tcode = p15_loader_start(&ld, &lo, err, sizeof(err));\n\t}\n\tif (code) {\n\t\tlogline("error", "load", err);\n\t\tp15_loader_free(&ld);\n\t\tp15_snapshot_free(&snap);\n\t\treturn code;\n\t}\n\trun.start_ns = ld.daemon_start_ns;\n\tcode = p15_snapshot_init(&snap, &run, err, sizeof(err));\n\tif (code) {\n\t\tlogline("error", "load", err);\n\t\tp15_snapshot_free(&snap);\n\t\treturn code;\n\t}\n', IT),   # snapshot loaded after attach
+    ("p15d.c", '\tcode = p15_snapshot_init(&snap, &run, err, sizeof(err));\n\tif (code) {\n\t\tlogline("error", "load", err);\n\t\tp15_snapshot_free(&snap);\n\t\treturn code;\n\t}\n\t{\n\t\tstruct p15_loader_opts lo = {\n\t\t\t.spine_ring_bytes = run.spine_ring_bytes, .bulk_ring_bytes = run.bulk_ring_bytes, .net = run.net,\n\t\t\t.files = run.files, .flow = run.cfg.flow, .test_no_path_fentry = run.cfg.test_no_path_fentry,\n\t\t\t.test_flow_file_fail_first = run.cfg.test_flow_file_fail_first,\n\t\t\t.file_map_entries = run.cfg.file_map_entries, .obj_map_entries = run.cfg.obj_map_entries,\n\t\t};\n\n\t\tcode = p15_loader_start(&ld, &lo, err, sizeof(err));\n\t}\n\tif (code) {\n\t\tlogline("error", "load", err);\n\t\tp15_loader_free(&ld);\n\t\tp15_snapshot_free(&snap);\n\t\treturn code;\n\t}\n\trun.start_ns = ld.daemon_start_ns;\n',
+     '\t{\n\t\tstruct p15_loader_opts lo = {\n\t\t\t.spine_ring_bytes = run.spine_ring_bytes, .bulk_ring_bytes = run.bulk_ring_bytes, .net = run.net,\n\t\t\t.files = run.files, .flow = run.cfg.flow, .test_no_path_fentry = run.cfg.test_no_path_fentry,\n\t\t\t.test_flow_file_fail_first = run.cfg.test_flow_file_fail_first,\n\t\t\t.file_map_entries = run.cfg.file_map_entries, .obj_map_entries = run.cfg.obj_map_entries,\n\t\t};\n\n\t\tcode = p15_loader_start(&ld, &lo, err, sizeof(err));\n\t}\n\tif (code) {\n\t\tlogline("error", "load", err);\n\t\tp15_loader_free(&ld);\n\t\tp15_snapshot_free(&snap);\n\t\treturn code;\n\t}\n\trun.start_ns = ld.daemon_start_ns;\n\tcode = p15_snapshot_init(&snap, &run, err, sizeof(err));\n\tif (code) {\n\t\tlogline("error", "load", err);\n\t\tp15_snapshot_free(&snap);\n\t\treturn code;\n\t}\n', IT),   # snapshot loaded after attach
     # queue: capacity, ordering, publication
     ("queue.c", "if (h - t >= q->n) {", "if (h - t > q->n) {", UNIT),
     ("queue.c", "\tatomic_store_explicit(&q->head, h, memory_order_release);", "", UNIT),
@@ -57,16 +59,16 @@ M = [
     ("writer.c", "\tdrained -= r->spine_selftest_consumed;", "", UNIT),
     ("writer.c", "\tuint64_t emitted = 0, drained = r->spine_selftest_consumed;", "\tuint64_t emitted = 0, drained = 0;", UNIT),
     ("writer.c", "\tif (inv == P15_INV_BROKEN)\n\t\tp15_run_set_state(r, P15_RUN_INVALID, why);", "", UNIT),
-    ("writer.c", "\tif (drained != atomic_load(&r->spine_written) + atomic_load(&r->spine_drain_lost)) {", "\tif (0) {", UNIT),
+    ("writer.c", "\tif (drained != atomic_load(&r->spine_written) + atomic_load(&r->spine_drain_lost) + atomic_load(&r->spine_shed)) {", "\tif (0) {", UNIT),
     ("writer.c", "\tif (emitted != drained + atomic_load(&r->spine_invalid)) {", "\tif (0) {", UNIT),
     ("writer.c", "\tbuf.e.signal = (uint32_t)atomic_load(&w->run->stop_signal);", "", IT),
     ("run.c", "\tcase P15_RUN_DEGRADED:\n\t\treturn P15_EXIT_DEGRADED;\n\tdefault:\n\t\treturn P15_EXIT_INVALID;", "\tdefault:\n\t\treturn P15_EXIT_OK;", IT),
     # file identity (ADR-0015, step 2a part 2): the shared bulk ring's books, FILE_STATS, the run state
-    ("drain.c", "atomic_fetch_add(is_net ? &d->run->net_drained : &d->run->file_drained, 1);",
-     "atomic_fetch_add(&d->run->net_drained, 1);", IT),
-    ("writer.c", "\tif (r->files) {\n\t\tif (file_books(r, why, n))", "\tif (0) {\n\t\tif (file_books(r, why, n))", UNIT),
+    ("drain.c", "atomic_fetch_add(is_net ? &d->run->net_drained : is_flow ? &d->run->flow_drained : &d->run->file_drained, 1);",
+     "atomic_fetch_add(is_flow ? &d->run->flow_drained : &d->run->net_drained, 1);", IT),
+    ("writer.c", "\t\tif (file_books(r, why, n) || flow_books(r, why, n))", "\t\tif (((void)file_books, 0) || flow_books(r, why, n))", UNIT),
     ("writer.c", "A(BACKING_LOST) + A(FENTRY_NO_INODE)) {", "A(BACKING_LOST)) {", UNIT),
-    ("writer.c", "if (A(SESSION_ENTRY) != A(SESSION_RETURN) + A(SESSION_NO_INODE) ||", "if (", UNIT),
+    ("writer.c", "if (A(SESSION_ENTRY) + A(SESSION_RETURNED_AFTER_COUNT) + A(SESSION_NOSLOT_RETURN) !=\n\t    A(SESSION_RETURN) + A(SESSION_NO_INODE) + A(SESSION_GATED) + A(SESSION_OPEN_AT_END) + A(SESSION_NOSLOT_ENTRY)) {", "if (0) {", UNIT),
     ("writer.c", "A(RET_BACKING) + A(SESSION_NO_COOKIE) + A(SESSION_NO_ENTRY)) {", "A(RET_BACKING) + A(SESSION_NO_ENTRY)) {", UNIT),
     ("writer.c", "A(MISSING_EMITTED) + A(MISSING_LOST) + A(VERDICT_EMITTED)", "A(MISSING_EMITTED) + A(VERDICT_EMITTED)", UNIT),
     # gate 3: the drain's adaptive poll and the writer's wait until its next deadline
@@ -85,11 +87,10 @@ M = [
     ("writer.c", "if (A(FREE_RUN) != A(CLOSE_EMITTED) + A(CLOSE_LOST) + A(FREE_UNREGISTERED)) {", "if (0) {", UNIT),
     ("writer.c", "uint64_t taken = atomic_load(&r->file_drained) + r->file_selftest_consumed + atomic_load(&r->file_invalid);",
      "uint64_t taken = atomic_load(&r->file_drained) + r->file_selftest_consumed;", UNIT),
-    ("writer.c", "if (!r->net && atomic_load(&r->file_drained) != atomic_load(&r->net_written) + atomic_load(&r->net_drain_lost)) {",
-     "if (0) {", UNIT),
+    ("writer.c", "\t\tif (!r->net) {\n\t\t\tuint64_t bulk", "\t\tif (0) {\n\t\t\tuint64_t bulk", UNIT),
     # the facts epoch (E-0151): without it an object first opened during the self-tests has no facts in the WAL
     ("loader.c", "\tif (l->file)\n\t\tl->file->data->facts_epoch++;", "", IT),
-    ("writer.c", "\tif (w->run->files)\n\t\tfile_stats(w);", "\tif (0)\n\t\tfile_stats(w);", IT),
+    ("writer.c", "\tif (w->run->files) {\n\t\tfile_stats(w);", "\tif (w->run->files) {\n\t\tif (0)\n\t\t\tfile_stats(w);", IT),
     ("loader.c", "\tif (o->files && (code = load_file(l, o, err, errlen)))\n\t\treturn code;",
      "\tif (0 && (code = load_file(l, o, err, errlen)))\n\t\treturn code;", IT),
     # the snapshot's FD pass (ADR-0015 rule 7, E-0160): case 9 of it_p15d.sh
@@ -108,7 +109,86 @@ M = [
     ("drain.c", "(d->open->ring != ring || d->open->cap - d->open->len < P15_RECORD_MAX_SIZE))", "(d->open->cap - d->open->len < P15_RECORD_MAX_SIZE))", UNIT),
     ("drain.c", "\t\tgot = ring__consume_n(r, room);", "\t\tgot = ring__consume(r);", IT),
     ("drain.c", "\tn = take_all(d);\n\tnote_poll_gap(d, p15_boot_ns());", "\tn = ring_buffer__consume(d->rb);\n\tnote_poll_gap(d, p15_boot_ns());", IT),
-    ("drain.c", "\tint n = d->spine ? take(d, d->spine, P15W_RING_SPINE) : 0, m;", "\tint n = 0, m;", IT),
+    ("drain.c", "\tint n = d->spine ? take(d, d->spine, P15W_RING_SPINE, 0) : 0, m, f;", "\tint n = 0, m, f;", IT),
+    # ADR-0032: a socket's FILE carries the cookie the kernel holds (it_p15d case 13 checks both TCP ends)
+    ("../bpf/progs/file.bpf.c", "\t\t  (__u64)sk->__sk_common.skc_cookie.counter);", "\t\t  0);", IT),
+    ("../bpf/progs/file.bpf.c", "\tr->sock_cookie = sock_cookie;\n", "", IT),
+    # the end of the flow programs' run (bpf/include/p15_flow.h; the design note of 2026-11-13): B1's
+    # terms by the unit test, the stop's order and the programs' count word by it_p15d cases 15 to 17
+    ("writer.c", "+ L(V_OWNED_BY_SOCK) + L(V_GATED) + L(OPEN_AT_END) +", "+ L(V_OWNED_BY_SOCK) + L(OPEN_AT_END) +", UNIT),
+    ("writer.c", "+ L(V_OWNED_BY_SOCK) + L(V_GATED) + L(OPEN_AT_END) +", "+ L(V_OWNED_BY_SOCK) + L(V_GATED) +", UNIT),
+    ("writer.c", "if (L(SESS_ENTRY) + L(RETURNED_AFTER_COUNT) + L(V_RELEASE_FAILED) + L(V_NO_SLOT_RETURN) !=",
+     "if (L(SESS_ENTRY) + L(V_RELEASE_FAILED) + L(V_NO_SLOT_RETURN) !=", UNIT),
+    ("writer.c", "if (L(SESS_ENTRY) + L(RETURNED_AFTER_COUNT) + L(V_RELEASE_FAILED) + L(V_NO_SLOT_RETURN) !=",
+     "if (L(SESS_ENTRY) + L(RETURNED_AFTER_COUNT) + L(V_NO_SLOT_RETURN) !=", UNIT),
+    ("writer.c", "if (L(SESS_ENTRY) + L(RETURNED_AFTER_COUNT) + L(V_RELEASE_FAILED) + L(V_NO_SLOT_RETURN) !=",
+     "if (L(SESS_ENTRY) + L(RETURNED_AFTER_COUNT) + L(V_RELEASE_FAILED) !=", UNIT),
+    ("writer.c", "	    L(V_NO_SLOT_ENTRY)) {", "	    0) {", UNIT),
+    ("barrier.c", "	if (test_fail)\n		return -ENOSYS;", "	(void)test_fail;", IT),
+    ("p15d.c", "	p15_run_set_state(r, P15_RUN_DEGRADED, msg);\n}\n\n/*\n * The end of the sessions", "}\n\n/*\n * The end of the sessions", IT),
+    ("p15d.c", "	rc = p15_loader_flow_count(l);\n", "	rc = 0;\n", IT),
+    ("p15d.c", "	p15_loader_flow_gate(l);\n", "", IT),
+    ("../bpf/progs/file.bpf.c", "	if (__sync_fetch_and_add(&st->open, 1) & P15_FLOW_OPEN_MASK)", "	if (0)", IT),
+    ("../bpf/progs/file.bpf.c", "		if (st)\n			rw_release(st);\n		else", "		if (st)\n			(void)rw_release;\n		else", IT),
+    ("../bpf/progs/file.bpf.c", "		if (claimed)\n			nw = w - P15_FLOW_CLAIM_ONE;\n		else if", "		if (0)\n			nw = w - P15_FLOW_CLAIM_ONE;\n		else if", IT),
+    ("../bpf/progs/file.bpf.c", "	if (flow_gate) {", "	if (0) {", IT),
+    # a return that never finds its call in the count: V_RELEASE_NONE moves (case 13's check)
+    ("../bpf/progs/file.bpf.c", "		else if (w & P15_FLOW_OPEN_MASK)\n			nw = w - 1;", "		else if (0)\n			nw = w - 1;", IT),
+    # the open path's session at the end (bpf/include/p15_file.h; it_p15d cases 18 and 19): the book's
+    # terms, then the gate, the count, the return's claimed branch and the iterator's claim
+    ("writer.c", "if (A(SESSION_ENTRY) + A(SESSION_RETURNED_AFTER_COUNT) + A(SESSION_NOSLOT_RETURN) !=", "if (A(SESSION_ENTRY) + A(SESSION_NOSLOT_RETURN) !=", UNIT),
+    ("writer.c", "if (A(SESSION_ENTRY) + A(SESSION_RETURNED_AFTER_COUNT) + A(SESSION_NOSLOT_RETURN) !=", "if (A(SESSION_ENTRY) + A(SESSION_RETURNED_AFTER_COUNT) !=", UNIT),
+    ("writer.c", "A(SESSION_NO_INODE) + A(SESSION_GATED) + A(SESSION_OPEN_AT_END) + A(SESSION_NOSLOT_ENTRY)) {", "A(SESSION_NO_INODE) + A(SESSION_OPEN_AT_END) + A(SESSION_NOSLOT_ENTRY)) {", UNIT),
+    ("writer.c", "A(SESSION_NO_INODE) + A(SESSION_GATED) + A(SESSION_OPEN_AT_END) + A(SESSION_NOSLOT_ENTRY)) {", "A(SESSION_NO_INODE) + A(SESSION_GATED) + A(SESSION_NOSLOT_ENTRY)) {", UNIT),
+    ("writer.c", "A(SESSION_NO_INODE) + A(SESSION_GATED) + A(SESSION_OPEN_AT_END) + A(SESSION_NOSLOT_ENTRY)) {", "A(SESSION_NO_INODE) + A(SESSION_GATED) + A(SESSION_OPEN_AT_END)) {", UNIT),
+    ("p15d.c", "	p15_loader_file_gate(l);\n", "", IT),
+    ("p15d.c", "	rc = p15_loader_file_count(l);\n", "	rc = 0;\n", IT),
+    ("../bpf/progs/file.bpf.c", "		if (file_gate) {", "		if (0) {", IT),
+    ("../bpf/progs/file.bpf.c", "	    (__sync_fetch_and_or(&fe->state, ST_SESSION_RETURNED) & ST_SESSION_CLAIMED))", "	    (__sync_fetch_and_or(&fe->state, ST_SESSION_RETURNED) & 0))", IT),
+    ("../bpf/progs/file.bpf.c", "		if (__sync_val_compare_and_swap(&fe->state, s, s | ST_SESSION_CLAIMED) == s) {\n			count(P15_FC_SESSION_OPEN_AT_END);", "		if (__sync_val_compare_and_swap(&fe->state, s, s | ST_SESSION_CLAIMED) == s) {", IT),
+    ("../bpf/progs/file.bpf.c", "		if ((s & (ST_SESSION_ENTRY | ST_SESSION_RETURNED | ST_SESSION_CLAIMED)) != ST_SESSION_ENTRY)", "		if ((s & (ST_SESSION_ENTRY | ST_SESSION_CLAIMED)) != ST_SESSION_ENTRY)", IT),
+    # the self-check (ADR-0019 G4.4; canary.c, selfcheck.c; test_canary and it_p15d cases 21 to 25)
+    ("canary.c", "		if (now - c->last_poll_ns > P15_CANARY_STALL_NS) {", "		if (0) {", UNIT),
+    ("canary.c", "now >= c->miss_deadline_ns && c->polls >= P15_CANARY_POLLS && !took &&", "now >= c->miss_deadline_ns && !took &&", UNIT),
+    ("canary.c", "now >= c->miss_deadline_ns && c->polls >= P15_CANARY_POLLS && !took &&", "now >= c->miss_deadline_ns && c->polls >= P15_CANARY_POLLS && !(took && 0) &&", UNIT),
+    ("canary.c", "			finish(c, c->all_seen_ns > c->deadline_ns ? P15_CANARY_MISS_KIND_LATE : 0,", "			finish(c, 0,", UNIT),
+    ("canary.c", "				c->cur_want &= ~P15_CANARY_EXEC;\n", "", UNIT),
+    ("canary.c", "		p15_run_set_state(c->run, P15_RUN_DEGRADED, msg);\n		publish_bad(c, kind, late_ns);", "		publish_bad(c, kind, late_ns);", IT),
+    ("canary.c", "		p15_run_set_state(c->run, P15_RUN_DEGRADED, msg);\n		publish_bad(c, kind, late_ns);", "		p15_run_set_state(c->run, P15_RUN_DEGRADED, msg);\n		(void)publish_bad;\n		(void)late_ns;", IT),
+    ("selfcheck.c", "		if (!err && info.id == r->links[i].id && info.prog_id == r->links[i].prog_id)", "		if (1)", IT),
+    ("writer.c", "		p15_run_set_state(r, P15_RUN_DEGRADED, msg);\n		memset(&m, 0, sizeof(m));\n		m.kind = P15_CANARY_MISS_KIND_LINK;", "		memset(&m, 0, sizeof(m));\n		m.kind = P15_CANARY_MISS_KIND_LINK;", IT),
+    ("p15d.c", "	rc = p15_loader_each_link(&ld, link_add, &run);\n", "	rc = 0;\n	(void)link_add;\n", IT),
+    ("drain.c", "	atomic_fetch_add(&d->run->spine_seq_next, 1);\n	p15_canary_see(&d->canary, h);", "	atomic_fetch_add(&d->run->spine_seq_next, 1);", IT),
+    # the open-file map's size from the host and its full state (decision 103; test_config, cases 26 and 27)
+    ("config.c", "	if (want < P15_FILE_MAP_DEFAULT)\n", "	if (0)\n", UNIT),
+    ("config.c", "	if (want > cap)\n", "	if (0)\n", UNIT),
+    ("config.c", "	if (cap > P15_FILE_MAP_MAX)\n", "	if (0)\n", UNIT),
+    ("config.c", "	uint64_t want = files_now * P15_FILE_MAP_HEADROOM;", "	uint64_t want = files_now;", UNIT),
+    ("p15d.c", "		run.cfg.file_map_entries = p15_file_map_auto(files, mem);\n", "", IT),
+    ("drain.c", "	if (f[P15_FC_FILE_MAP_FULL] != d->prev_file[P15_FC_FILE_MAP_FULL])\n		p15_run_set_state(d->run, P15_RUN_DEGRADED,", "	if (0)\n		p15_run_set_state(d->run, P15_RUN_DEGRADED,", IT),
+    # the WAL's free-space guard (F-02; space.c, wal.c, writer.c; test_space, test_wal, test_run, it_p15d 28 and 29)
+    ("space.c", "	if (avail < s->reserve)\n		return P15_SPACE_SHED_ALL;", "	if (0)\n		return P15_SPACE_SHED_ALL;", SPACE),
+    ("space.c", "	if (lv == P15_SPACE_SHED_ALL && avail < up_res)", "	if (lv == P15_SPACE_SHED_ALL && avail < up_res - s->reserve / 8)", SPACE),
+    ("space.c", "	if (lv >= P15_SPACE_SHED_BULK && avail < up_low)", "	if (lv >= P15_SPACE_SHED_BULK && avail < up_low - s->low / 8)", SPACE),
+    ("space.c", "	s->avail = s->avail > bytes ? s->avail - bytes : 0;", "	(void)bytes;", SPACE),
+    ("space.c", "		return s->level < P15_SPACE_SHED_ALL;", "		return 1;", SPACE),
+    ("space.c", "	if (l < 2 * r)\n		l = 2 * r;", "	if (0)\n		l = 2 * r;", SPACE),
+    ("wal.c", "		if (ftruncate(w->fd, (off_t)w->seg_bytes) || lseek(w->fd, (off_t)w->seg_bytes, SEEK_SET) < 0)", "		if (lseek(w->fd, (off_t)w->seg_bytes, SEEK_SET) < 0)", WAL),
+    ("wal.c", "	if (rc == -ENOSPC || rc == -EDQUOT) {\n		/* the disk is full (F-02)", "	if (0) {\n		/* the disk is full (F-02)", WAL),
+    ("wal.c", "	if (!w->in_open && !w->hold_rotation && w->seg_batches > 0", "	if (!w->in_open && w->seg_batches > 0", WAL),
+    ("writer.c", "	if (drained != atomic_load(&r->spine_written) + atomic_load(&r->spine_drain_lost) + atomic_load(&r->spine_shed)) {", "	if (drained != atomic_load(&r->spine_written) + atomic_load(&r->spine_drain_lost)) {", UNIT),
+    ("writer.c", "	if (!p15_space_allows(&w->space, ring)) {\n		shed(w, ring, count, buf, len, 0);\n		return;\n	}", "", IT),
+    ("writer.c", "	p15_run_set_state(r, P15_RUN_DEGRADED, msg);\n}\n\nstatic void append", "}\n\nstatic void append", IT),
+    ("writer.c", "		if (p15_space_refresh(&w->space, p15w_fd(w->wal)) > 0)\n			space_changed(w);\n", "", IT),
+    ("writer.c", "			forks += h->type == P15_T_FORK;", "			forks += 0;", IT),   # 122: shed FORKs uncounted: the tree check goes INVALID
+    # FLOW's own ring (ADR-0051 draft, F-01). 123-124 need the flow programs: the VM, it_p15d case 30.
+    ("drain.c", "		    !p15q_may_take(&d->run->q, keep)) {", "		    0) {", IT),   # 123: FLOW takes every free batch
+    ("drain.c", "	atomic_fetch_add(&d->run->flow_drained, 1);\n	p15_canary_see(&d->canary, h);", "	p15_canary_see(&d->canary, h);", IT),   # 124: flow-ring FLOWs off the books
+    ("queue.h", "	return q->n - p15q_depth(q) > keep;", "	return q->n - p15q_depth(q) >= keep;", UNIT),   # 125: the reserve one short
+    ("config.c", "	uint32_t keep = c->flow_keep_batches ? c->flow_keep_batches : c->queue_batches / 4;", "	uint32_t keep = c->flow_keep_batches;", UNIT),   # 126: the auto reserve gone
+    ("canary.c", "	c->deadline_ns += over_ns;", "	(void)over_ns;", UNIT),   # 127: the drain's oversleep not excused
+    ("canary.c", "		else if (!c->all_seen_ns && now >= c->miss_deadline_ns && c->polls", "		else if (!c->all_seen_ns && now >= c->deadline_ns && c->polls", UNIT),   # 128: a miss waits on the moved deadline
+    ("canary.c", "	c->last_poll_ns += want_ns;", "	(void)want_ns;", UNIT),   # 129: a deliberate pause counts toward the stall bound
 ]
 
 
@@ -135,13 +215,18 @@ def main() -> int:
         # VirtualBox guest can stall for minutes, E-0088); a mutant that runs out of time is TIMEOUT and
         # is not counted as killed (E-0157).
         limit = {}
-        for name, test in (("unit tests", UNIT), ("end-to-end test", IT)):
+        names = {UNIT: "unit tests", IT: "end-to-end test", SPACE: "space-guard tests", WAL: "WAL tests"}
+        needed = [t for t in names if any(m[3] == t for i, m in enumerate(M) if not only or i in only)]
+        for name, test in ((names[t], t) for t in needed):
             t0 = time.monotonic()
             r = subprocess.run(f"timeout 900 sh -c '{test}'", shell=True, cwd=ROOT, capture_output=True, text=True)
             dt = time.monotonic() - t0
             if r.returncode:
+                # the whole output, for a failure that the lines below do not explain (a flaky case)
+                keep = ROOT / "build" / f"mutate-baseline-{name.replace(' ', '-')}.txt"
+                keep.write_text(r.stdout + r.stderr)
                 print(f"baseline: the {name} fail on the unmutated tree (exit {r.returncode} after {dt:.0f} s); "
-                      "no mutant was run\n" +
+                      f"no mutant was run; the whole output is in {keep}\n" +
                       "".join(ln + "\n" for ln in (r.stdout + r.stderr).splitlines() if "FAIL" in ln) +   # wherever it failed
                       (r.stdout + r.stderr)[-3000:], flush=True)
                 return 2
@@ -165,6 +250,13 @@ def main() -> int:
             killed += dead
             tag = ("killed  " if dead else "NO BUILD" if not built else "TIMEOUT " if timed_out else "SURVIVED")
             print(f"{tag} {i} {f} {old.strip().splitlines()[0][:70]} ({dt:.0f} s)", flush=True)
+            if dead:
+                # which checks killed it: a kill by an unrelated flaky check is not evidence
+                fails = [ln.strip() for ln in (r.stdout + r.stderr).splitlines() if "FAIL" in ln]
+                for ln in fails[:3]:
+                    print(f"           {ln[:150]}", flush=True)
+                with open(ROOT / "build" / "mutate-kills.txt", "a") as k:
+                    k.write(f"== {i} {f} {old.strip().splitlines()[0][:100]}\n" + "".join(x + "\n" for x in fails))
     finally:
         for f, text in orig.items():
             (ROOT / "daemon" / f).write_text(text)

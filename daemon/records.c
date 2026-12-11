@@ -26,9 +26,15 @@ static size_t fixed_size(__u16 type, __u16 version)
 	case P15_T_BACKING: return version == 1 ? sizeof(struct p15_backing_v1) : 0;
 	case P15_T_CLOSE:  return version == 1 ? sizeof(struct p15_close_v1) : 0;
 	case P15_T_FD:     return version == 1 ? sizeof(struct p15_fd_v1) : 0;
-	case P15_T_FILE_STATS: return version == 1 ? sizeof(struct p15_file_stats_v1) : version == 2 ? sizeof(struct p15_file_stats_v2) : 0;
-	case P15_T_FILE:   return version == 1 ? sizeof(struct p15_file_v1) : 0;
+	case P15_T_FILE_STATS: return version == 1 ? sizeof(struct p15_file_stats_v1) : version == 2 ? sizeof(struct p15_file_stats_v2) :
+			       version == 3 ? sizeof(struct p15_file_stats_v3) : 0;
+	case P15_T_FILE:   return version == 1 ? sizeof(struct p15_file_v1) : version == 2 ? sizeof(struct p15_file_v2) : 0;
 	case P15_T_FLOW:   return version == 1 ? sizeof(struct p15_flow_v1) : 0;
+	case P15_T_FLOW_STATS: return version == 1 ? sizeof(struct p15_flow_stats_v1) : 0;
+	case P15_T_SELF_STATS: return version == 1 ? sizeof(struct p15_self_stats_v1) : 0;
+	case P15_T_CANARY_MISS: return version == 1 ? sizeof(struct p15_canary_miss_v1) : 0;
+	case P15_T_WAL_SPACE: return version == 1 ? sizeof(struct p15_wal_space_v1) : 0;
+	case P15_T_FLOW_RING: return version == 1 ? sizeof(struct p15_flow_ring_v1) : 0;
 	}
 	return 0;
 }
@@ -188,33 +194,43 @@ static int check_file(const void *data, size_t fixed, const char **why)
 		return check_tail(data, fixed, (size_t)r->facts_len + r->path_len, 0, why);
 	}
 	case P15_T_FILE: {
-		const struct p15_file_v1 *r = data;
-		static const __u8 zero[sizeof(r->_pad)];
+		/* v2 (ADR-0032) is v1 with sock_cookie after obj: the same checks on the fields after it.
+		 * sock_cookie itself takes any value: 0 is "not a socket, or no cookie made yet". */
+		const struct p15_file_v1 *r1 = data;
+		const struct p15_file_v2 *r2 = data;
+		int v2 = h->version == 2;
+		__u32 fflags = v2 ? r2->fflags : r1->fflags, seen = v2 ? r2->seen : r1->seen;
+		__u32 name_full = v2 ? r2->name_full : r1->name_full, facts_full = v2 ? r2->facts_full : r1->facts_full;
+		__u16 name_len = v2 ? r2->name_len : r1->name_len, facts_len = v2 ? r2->facts_len : r1->facts_len;
+		const char *pad = v2 ? r2->_pad : r1->_pad;
+		static const __u8 zero[sizeof(r1->_pad)];
 
-		if (r->fflags & ~P15_FF_OBJ_NEW) {
+		_Static_assert(sizeof(r1->_pad) == sizeof(r2->_pad), "FILE v1 and v2 padding");
+		_Static_assert(P15_FILE_V1_NAME_MAX == P15_FILE_V2_NAME_MAX, "FILE v1 and v2 name");
+		if (fflags & ~P15_FF_OBJ_NEW) {
 			*why = "FILE: fflags bits this record never carries";
 			return -EINVAL;
 		}
-		if (r->seen < 3 || r->seen > 5) {
+		if (seen < 3 || seen > 5) {
 			*why = "FILE: unknown 'seen'";
 			return -EINVAL;
 		}
-		if (!!(h->flags & P15_F_TRUNCATED) != (r->name_full != r->name_len) || r->name_full < r->name_len) {
+		if (!!(h->flags & P15_F_TRUNCATED) != (name_full != name_len) || name_full < name_len) {
 			*why = "FILE: name_full differs from name_len without TRUNCATED, or the reverse";
 			return -EINVAL;
 		}
-		if (r->facts_len > P15_PART_OBJFACTS_SIZE || r->name_len > P15_FILE_V1_NAME_MAX ||
-		    fixed + r->facts_len + r->name_len > h->len) {
+		if (facts_len > P15_PART_OBJFACTS_SIZE || name_len > P15_FILE_V1_NAME_MAX ||
+		    fixed + facts_len + name_len > h->len) {
 			*why = "variable field beyond len";
 			return -EINVAL;
 		}
-		if (check_part(data, fixed, r->facts_len, r->facts_full, r->fflags & P15_FF_OBJ_NEW,
+		if (check_part(data, fixed, facts_len, facts_full, fflags & P15_FF_OBJ_NEW,
 			       "FILE: facts is neither absent nor a whole OBJFACTS",
 			       "FILE: facts present without its flag, or its flag without it", why))
 			return -EINVAL;
-		if (check_tail(data, fixed, (size_t)r->facts_len + r->name_len, 0, why))
+		if (check_tail(data, fixed, (size_t)facts_len + name_len, 0, why))
 			return -EINVAL;
-		if (memcmp(r->_pad, zero, sizeof(zero))) {
+		if (memcmp(pad, zero, sizeof(zero))) {
 			*why = "FILE: non-zero padding";
 			return -EINVAL;
 		}
@@ -477,6 +493,11 @@ const char *p15_type_name(__u16 type)
 	case P15_T_CLOSE:      return "CLOSE";
 	case P15_T_FD:         return "FD";
 	case P15_T_FILE_STATS: return "FILE_STATS";
+	case P15_T_FLOW_STATS: return "FLOW_STATS";
+	case P15_T_SELF_STATS: return "SELF_STATS";
+	case P15_T_CANARY_MISS: return "CANARY_MISS";
+	case P15_T_WAL_SPACE: return "WAL_SPACE";
+	case P15_T_FLOW_RING: return "FLOW_RING";
 	case P15_T_FILE:       return "FILE";
 	case P15_T_FLOW:       return "FLOW";
 	}
@@ -608,6 +629,48 @@ int p15_rec_format(const void *data, char *buf, size_t n)
 				    (unsigned long long)r->net_written, (unsigned long long)r->net_drain_lost,
 				    (unsigned long long)r->bulk_fill_max);
 	}
+	case P15_T_WAL_SPACE: {
+		const struct p15_wal_space_v1 *r = data;
+		static const char *const lv[] = { "?", "ok", "shed_bulk", "shed_all" };
+
+		return k + snprintf(buf + k, n - k, " level=%s transitions=%u avail_mib=%llu low_mib=%llu reserve_mib=%llu "
+				    "shed spine=%llu (fork=%llu exit=%llu) bulk=%llu daemon=%llu nospace=%llu",
+				    lv[r->level <= P15_WAL_SPACE_LEVEL_MAX ? r->level : 0], r->transitions,
+				    (unsigned long long)(r->avail_bytes >> 20), (unsigned long long)(r->low_bytes >> 20),
+				    (unsigned long long)(r->reserve_bytes >> 20), (unsigned long long)r->spine_shed,
+				    (unsigned long long)r->fork_shed, (unsigned long long)r->exit_shed, (unsigned long long)r->bulk_shed, (unsigned long long)r->daemon_shed,
+				    (unsigned long long)r->nospace);
+	}
+	case P15_T_FLOW_RING: {
+		const struct p15_flow_ring_v1 *r = data;
+
+		return k + snprintf(buf + k, n - k, " ring_kib=%llu fill_max=%llu deferred=%llu queue_full=%llu keep=%u/%u",
+				    (unsigned long long)(r->ring_bytes >> 10), (unsigned long long)r->fill_max,
+				    (unsigned long long)r->deferred, (unsigned long long)r->queue_full, r->keep_batches,
+				    r->queue_batches);
+	}
+	case P15_T_SELF_STATS: {
+		const struct p15_self_stats_v1 *r = data;
+
+		return k + snprintf(buf + k, n - k, " canary: runs=%llu missed=%llu late=%llu spawn_failed=%llu exec_failed=%llu "
+				    "unfinished=%llu stalled=%llu every=%us want=0x%x links: %u checks=%llu missing=%llu",
+				    (unsigned long long)r->canary_runs, (unsigned long long)r->canary_missed,
+				    (unsigned long long)r->canary_late, (unsigned long long)r->canary_spawn_failed,
+				    (unsigned long long)r->canary_exec_failed, (unsigned long long)r->canary_unfinished,
+				    (unsigned long long)r->canary_stalled, r->canary_interval_s, r->canary_want, r->links,
+				    (unsigned long long)r->link_checks, (unsigned long long)r->links_missing);
+	}
+	case P15_T_CANARY_MISS: {
+		const struct p15_canary_miss_v1 *r = data;
+		static const char *const kinds[] = { "?", "RECORD", "LATE", "LINK" };
+
+		if (r->kind == P15_CANARY_MISS_KIND_LINK)
+			return k + snprintf(buf + k, n - k, " LINK index=%u name=\"%.*s\" err=%u", r->link_index,
+					    (int)sizeof(r->link_name), r->link_name, r->link_err);
+		return k + snprintf(buf + k, n - k, " %s canary=%llu pid=%u want=0x%x seen=0x%x late_ms=%u n=%u",
+				    kinds[r->kind <= P15_CANARY_MISS_KIND_MAX ? r->kind : 0], (unsigned long long)r->canary_n,
+				    r->canary_pid, r->want, r->seen, r->late_ms, r->n);
+	}
 	case P15_T_END: {
 		const struct p15_end_v1 *r1 = data;
 		const struct p15_end_v2 *r2 = data;
@@ -737,6 +800,15 @@ int p15_rec_format(const void *data, char *buf, size_t n)
 	case P15_T_FILE: {
 		const struct p15_file_v1 *r = data;
 
+		if (h->version == 2) {
+			const struct p15_file_v2 *q = data;
+
+			printable(a, sizeof(a), (const __u8 *)(q + 1) + q->facts_len, q->name_len);
+			return k + snprintf(buf + k, n - k, " fid=%llu obj=%llu sock_cookie=%llu fflags=0x%x f_flags=0%o f_mode=0x%x "
+					    "seen=%u name=\"%s\"(%u/%u)", (unsigned long long)q->fid, (unsigned long long)q->obj,
+					    (unsigned long long)q->sock_cookie, q->fflags, q->f_flags, q->f_mode, q->seen, a,
+					    q->name_len, q->name_full);
+		}
 		printable(a, sizeof(a), (const __u8 *)(r + 1) + r->facts_len, r->name_len);
 		return k + snprintf(buf + k, n - k, " fid=%llu obj=%llu fflags=0x%x f_flags=0%o f_mode=0x%x seen=%u name=\"%s\"(%u/%u)",
 				    (unsigned long long)r->fid, (unsigned long long)r->obj, r->fflags, r->f_flags, r->f_mode,
@@ -754,9 +826,23 @@ int p15_rec_format(const void *data, char *buf, size_t n)
 	case P15_T_FILE_STATS: {
 		const struct p15_file_stats_v1 *r = data;
 
-		if (h->version == 2) {
+		if (h->version == 2 || h->version == 3) {
+			/* version 3 is version 2 with fields added after it (asserted below) */
 			const struct p15_file_stats_v2 *s = data;
 
+			P15_ASSERT(P15_OFFSETOF(struct p15_file_stats_v3, obj_map_entries) ==
+				   P15_OFFSETOF(struct p15_file_stats_v2, obj_map_entries), "FILE_STATS v3 starts as v2");
+			if (h->version == 3) {
+				const struct p15_file_stats_v3 *t = data;
+
+				k += snprintf(buf + k, n - k, " at_end=%llu returned_after=%llu gated=%llu noslot=%llu/%llu",
+					      (unsigned long long)t->session_open_at_end,
+					      (unsigned long long)t->session_returned_after_count,
+					      (unsigned long long)t->session_gated, (unsigned long long)t->session_noslot_entry,
+					      (unsigned long long)t->session_noslot_return);
+				if (k < 0 || (size_t)k >= n)
+					return k;
+			}
 			k += snprintf(buf + k, n - k, " walked=%llu raced=%llu walk_truncated=%llu unnamed=%llu ret_backing=%llu/%llu",
 				      (unsigned long long)s->walked, (unsigned long long)s->walk_raced,
 				      (unsigned long long)s->walk_truncated, (unsigned long long)s->walk_unnamed,

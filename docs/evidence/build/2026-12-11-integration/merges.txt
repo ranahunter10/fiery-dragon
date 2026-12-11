@@ -1,0 +1,26 @@
+Integration branch: merges in order (first parent), from main b5331c23c004
+acc09d1 Merge PR #107 (docs/state-2026-11-19) into the integration branch
+f0cb68f Merge PR #90 (capture/flow-programs) into the integration branch
+6f45480 Merge PR #91 (feat/graph-flow-edges) into the integration branch
+497b3b3 Merge PR #99 (net/socket-join) into the integration branch
+35150bc Merge PR #105 (dragon/demo) into the integration branch
+626ff41 Merge PR #106 (dragon/workloads) into the integration branch
+77c3077 Merge PR #108 (feat/graph-story-viewer) into the integration branch
+afbfee2 Merge PR #95 (dragon/detach-fix) into the integration branch
+a3a92e1 Merge PR #97 (bench/soak-flow-stats) into the integration branch
+a72c62b Merge PR #98 (bench/flow-cost-witness) into the integration branch
+bb23986 Merge PR #100 (dragon/open-detach) into the integration branch
+582aea3 Merge PR #101 (dragon/canary) into the integration branch
+197da3a Merge PR #102 (dragon/file-map-size) into the integration branch
+7f28feb Merge PR #103 (dragon/disk-space) into the integration branch
+4248215 Merge PR #104 (dragon/flow-ring) into the integration branch
+
+Conflicts and how each was resolved
+- docs/journal/engineering-log.csv (#99, #105, #97, #98, and others): both sides' rows kept; one row, E-0255, came in twice byte-identical and is kept once; rows sorted by id. check_csv: 0 problems.
+- docs/STATE.md (every PR): rebuilt section by section from all 15 copies (see README.md).
+- daemon/records.c (#100): FILE v2 (#99, ADR-0032) and FILE_STATS v3 (#100) both kept in the size table.
+- daemon/tests/it_p15d.sh (#95): case 13 reads both new fields, v_release_none (#95) and the cookie join (#99).
+- daemon/tests/mutate_p15d.py (#95, #104): both sides' mutants kept; the drain.c anchor follows the merged drain.c (#104's take(..., 0)).
+- daemon/tests/mutate_records.py (#101, #103, #104): both sides' mutants kept; the old FILE v1-only anchor dropped, since records.c now has FILE v2 (#99's anchor covers it).
+- docs/decisions/README.md (#104): both rows kept, ADR-0032 and ADR-0051.
+- schema/generated/* (#95, #100 to #104): regenerated from schema/records.toml, which merged without a conflict (python schema/gen/gen.py; --check: 36 records, 0 problems).

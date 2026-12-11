@@ -7,6 +7,7 @@
 #include "drain.h"
 #include "exitcodes.h"
 #include "p15_file.h"
+#include "p15_flow.h"
 #include "p15_records.h"
 #include "queue.h"
 #include "run.h"
@@ -145,7 +146,7 @@ int main(void)
 	test_poll_next();
 	test_writer_wait();
 	test_drain_room();
-	char why[200];
+	char why[256];
 
 	reset();
 	EXPECT(p15_run_exit_code(&r) == P15_EXIT_OK, "fresh run: exit 0");
@@ -187,6 +188,14 @@ int main(void)
 	books(50, 45, 5, 45, 44);
 	r.spine_drain_lost = 4;
 	EXPECT(p15_invariant_check(&r, why, sizeof(why)) == P15_INV_CLOSED, "drain_lost closes the last side");
+	/* F-02: records the disk could not take are a term of the same side, never silent */
+	r.spine_drain_lost = 1;
+	r.spine_shed = 3;
+	EXPECT(p15_invariant_check(&r, why, sizeof(why)) == P15_INV_CLOSED, "shed records close the writer side too");
+	r.spine_shed = 2;
+	EXPECT(p15_invariant_check(&r, why, sizeof(why)) == P15_INV_BROKEN && strstr(why, "shed 2"),
+	       "a shed record uncounted: broken, and the message names the shed term");
+	r.spine_shed = 3;
 	/* NET books (ADR-0004 rule 4): seen = emitted + reserve_failed + excluded; emitted = drained + self-test + invalid */
 	reset();
 	books(50, 45, 5, 45, 45);
@@ -214,7 +223,16 @@ int main(void)
 	r.filec[P15_FC_OPEN_LOST] = 1;
 	r.filec[P15_FC_BACKING_EMITTED] = 2;
 	r.filec[P15_FC_BACKING_LOST] = 1;
-	r.filec[P15_FC_SESSION_ENTRY] = 22;
+	/* session entries: 25 + returned after the count 1 + no-slot returns 1
+	 * = returns 21 + no inode 1 + gated 1 + open at the end 2 + no-slot entries 2 */
+	r.filec[P15_FC_SESSION_ENTRY] = 25;
+	r.filec[P15_FC_SESSION_GATED] = 1;
+	r.filec[P15_FC_SESSION_OPEN_AT_END] = 2;
+	r.filec[P15_FC_SESSION_RETURNED_AFTER_COUNT] = 1;
+	r.filec[P15_FC_SESSION_NOSLOT_ENTRY] = 2;
+	r.filec[P15_FC_SESSION_NOSLOT_RETURN] = 1;
+	r.filec[P15_FC_SESSION_CLAIM_RACE] = 3;   /* reported only: no term of any book */
+	r.filec[P15_FC_SESSION_REENTERED] = 2;    /* reported only */
 	r.filec[P15_FC_SESSION_NO_INODE] = 1;
 	r.filec[P15_FC_SESSION_RETURN] = 21;
 	r.filec[P15_FC_SESSION_COMMON] = 14;
@@ -235,8 +253,9 @@ int main(void)
 	r.file_selftest_consumed = 8;      /* emitted: 16 + 2 + 1 + 2 + 9 + 1 + 1 = 32 = 22 drained + 8 self-test + 2 invalid */
 	r.file_drained = 22;
 	r.file_invalid = 2;
-	r.net_written = 21;                /* the bulk ring's writer side: 22 drained = 21 written + 1 lost in the drain */
-	r.net_drain_lost = 1;
+	r.net_written = 19;                /* the bulk ring's writer side: 22 drained = 19 written + 1 lost in the drain */
+	r.net_drain_lost = 1;              /* + 2 shed for a full disk (F-02) */
+	r.net_shed = 2;
 	EXPECT(p15_invariant_check(&r, why, sizeof(why)) == P15_INV_CLOSED, "file books close");
 #define BREAKS(field, delta, word, msg) do { r.field += (delta); r.state = P15_RUN_RUNNING; \
 	EXPECT(p15_invariant_check(&r, why, sizeof(why)) == P15_INV_BROKEN && strstr(why, word), msg); \
@@ -244,9 +263,19 @@ int main(void)
 	BREAKS(filec[P15_FC_OPEN_LOST], 1, "fentry runs", "a fentry run unaccounted: broken");
 	BREAKS(filec[P15_FC_FENTRY_NO_INODE], 1, "fentry runs", "the no-inode return is on the fentry books");
 	BREAKS(filec[P15_FC_SESSION_NO_INODE], 1, "session entries", "session entry side broken");
-	BREAKS(filec[P15_FC_SESSION_NO_COOKIE], 1, "session entries", "session return side broken");
-	BREAKS(filec[P15_FC_MISSING_LOST], 1, "session entries", "a lost PATH_MISSING open is on the session books");
-	BREAKS(filec[P15_FC_RET_BACKING], 1, "session entries", "the return's BACKING branch is on the session books");
+	BREAKS(filec[P15_FC_SESSION_GATED], 1, "session entries", "an entry after the gate is a term");
+	BREAKS(filec[P15_FC_SESSION_OPEN_AT_END], 1, "session entries", "an open in flight at the end is a term");
+	BREAKS(filec[P15_FC_SESSION_RETURNED_AFTER_COUNT], 1, "session entries", "a counted open that returned is taken back");
+	BREAKS(filec[P15_FC_SESSION_NOSLOT_ENTRY], 1, "session entries", "an entry without an open-file entry is a term");
+	BREAKS(filec[P15_FC_SESSION_NOSLOT_RETURN], 1, "session entries", "... and its return");
+	r.filec[P15_FC_SESSION_ENTRY] += 1;
+	r.state = P15_RUN_RUNNING;
+	EXPECT(p15_invariant_check(&r, why, sizeof(why)) == P15_INV_BROKEN &&
+	       strstr(why, "entry 26 rac 1 nsret 1 != ret 21 noino 1 gated 1 open 2 nsent 2"), "the message prints every term");
+	r.filec[P15_FC_SESSION_ENTRY] -= 1;
+	BREAKS(filec[P15_FC_SESSION_NO_COOKIE], 1, "session returns", "session return side broken");
+	BREAKS(filec[P15_FC_MISSING_LOST], 1, "session returns", "a lost PATH_MISSING open is on the session books");
+	BREAKS(filec[P15_FC_RET_BACKING], 1, "session returns", "the return's BACKING branch is on the session books");
 	BREAKS(filec[P15_FC_WALKED], 1, "walked", "the return's OPENs = walked + without a path");
 	BREAKS(filec[P15_FC_WALK_UNNAMED], 1, "walked", "... both terms");
 	BREAKS(filec[P15_FC_RET_BACKING_LOST], 1, "BACKING", "the return's BACKING written + lost");
@@ -255,8 +284,71 @@ int main(void)
 	BREAKS(file_selftest_consumed, 1, "FILE: emitted", "a record the self-test took, uncounted: broken");
 	BREAKS(file_invalid, 1, "FILE: emitted", "invalid records are on the drain side");
 	BREAKS(net_drain_lost, 1, "bulk ring", "the shared ring's writer side broken");
+	BREAKS(net_shed, 1, "shed", "shed bulk records are a term of the shared ring's writer side");
 	r.state = P15_RUN_RUNNING;
 	EXPECT(p15_invariant_check(&r, why, sizeof(why)) == P15_INV_CLOSED, "restored: closed again");
+
+	/* data-flow books (bpf/include/p15_flow.h, B1 to B5), added to the same closed file-identity run.
+	 * FLOW and FILE records share the bulk ring, so they add to the writer side (net_written). */
+	r.flowc[P15_FLC_SESS_ENTRY] = 34;      /* B1: entries = returns + excluded self, kthread + owned by a socket */
+	r.flowc[P15_FLC_V_EXCL_SELF] = 3;
+	r.flowc[P15_FLC_V_EXCL_KTHREAD] = 2;
+	r.flowc[P15_FLC_V_OWNED_BY_SOCK] = 3;
+	/* ... and the end's terms (p15_flow.h): 34 + returned after the count 2 + release failed 1 +
+	 * no-slot returns 1 = 26 + 3 + 2 + 3 + gated 1 + open at end 2 + no-slot entries 1 */
+	r.flowc[P15_FLC_V_GATED] = 1;
+	r.flowc[P15_FLC_OPEN_AT_END] = 2;
+	r.flowc[P15_FLC_RETURNED_AFTER_COUNT] = 2;
+	r.flowc[P15_FLC_V_RELEASE_FAILED] = 1;
+	r.flowc[P15_FLC_V_NO_SLOT_ENTRY] = 1;
+	r.flowc[P15_FLC_V_NO_SLOT_RETURN] = 1;
+	r.flowc[P15_FLC_V_ENTRY_WHILE_OPEN] = 5;   /* reported only: no term of any book */
+	r.flowc[P15_FLC_V_CLAIM_RACE] = 4;         /* reported only */
+	r.flowc[P15_FLC_V_RELEASE_NONE] = 3;       /* reported only: its entry and its return are both counted */
+	r.flowc[P15_FLC_SESS_RETURN] = 26;     /* B2: returns = empty + failed + no inode + emit attempts */
+	r.flowc[P15_FLC_V_EMPTY] = 4;
+	r.flowc[P15_FLC_V_FAILED] = 1;
+	r.flowc[P15_FLC_V_NO_INODE] = 1;
+	r.flowc[P15_FLC_V_ATTEMPT] = 20;
+	r.flowc[P15_FLC_SOCK_SEEN] = 19;       /* B3: sock = excluded + no-file + empty + failed + no inode + attempts */
+	r.flowc[P15_FLC_S_NO_INODE] = 1;
+	r.flowc[P15_FLC_S_EXCL_SELF] = 2;
+	r.flowc[P15_FLC_S_EXCL_KTHREAD] = 1;
+	r.flowc[P15_FLC_S_NO_FILE] = 3;
+	r.flowc[P15_FLC_S_EMPTY] = 1;
+	r.flowc[P15_FLC_S_FAILED] = 1;
+	r.flowc[P15_FLC_S_ATTEMPT] = 10;
+	r.flowc[P15_FLC_READ_EMITTED] = 12;    /* B4: attempts (20+10) = written (28) + lost (2) */
+	r.flowc[P15_FLC_WRITE_EMITTED] = 6;
+	r.flowc[P15_FLC_SEND_EMITTED] = 5;
+	r.flowc[P15_FLC_RECV_EMITTED] = 5;
+	r.flowc[P15_FLC_FLOW_LOST] = 2;
+	r.flowc[P15_FLC_FILE_EMITTED] = 4;     /* B5: FLOW 28 + FILE 4 = drained 29 + self-test 2 + invalid 1 */
+	r.flow_drained = 29;
+	r.flow_selftest_consumed = 2;
+	r.flow_invalid = 1;
+	r.net_written += 29;                   /* the bulk ring carries the 29 drained flow records too */
+	EXPECT(p15_invariant_check(&r, why, sizeof(why)) == P15_INV_CLOSED, "file and flow books close together");
+	BREAKS(flowc[P15_FLC_V_EXCL_SELF], 1, "vfs entries", "B1: a vfs entry unaccounted");
+	BREAKS(flowc[P15_FLC_V_GATED], 1, "vfs entries", "B1: an entry after the gate is a term");
+	BREAKS(flowc[P15_FLC_OPEN_AT_END], 1, "vfs entries", "B1: a call open at the end is a term");
+	BREAKS(flowc[P15_FLC_RETURNED_AFTER_COUNT], 1, "vfs entries", "B1: a counted call that returned is taken back");
+	BREAKS(flowc[P15_FLC_V_RELEASE_FAILED], 1, "vfs entries", "B1: a failed release is a term");
+	BREAKS(flowc[P15_FLC_V_NO_SLOT_ENTRY], 1, "vfs entries", "B1: a slot-less entry is a term");
+	BREAKS(flowc[P15_FLC_V_NO_SLOT_RETURN], 1, "vfs entries", "B1: a slot-less return is a term");
+	BREAKS(flowc[P15_FLC_V_EMPTY], 1, "vfs returns", "B2: a vfs return unaccounted");
+	BREAKS(flowc[P15_FLC_S_NO_FILE], 1, "sock events", "B3: a sock event unaccounted");
+	BREAKS(flowc[P15_FLC_V_OWNED_BY_SOCK], 1, "vfs entries", "B1: a socket's vfs entry unaccounted");
+	BREAKS(flowc[P15_FLC_V_NO_INODE], 1, "vfs returns", "B2: a vfs return without an inode unaccounted");
+	BREAKS(flowc[P15_FLC_S_NO_INODE], 1, "sock events", "B3: a sock event without an inode unaccounted");
+	BREAKS(flowc[P15_FLC_FLOW_LOST], 1, "emit attempts", "B4: attempts != written + lost");
+	BREAKS(flowc[P15_FLC_FILE_EMITTED], 1, "FLOW: written", "B5: a FILE record off the drain side");
+	BREAKS(flow_selftest_consumed, 1, "FLOW: written", "B5: a record the self-test took, uncounted");
+	BREAKS(flow_invalid, 1, "FLOW: written", "B5: invalid flow records are on the drain side");
+	BREAKS(net_drain_lost, 1, "bulk ring", "the flow records count on the shared ring's writer side");
+	r.state = P15_RUN_RUNNING;
+	EXPECT(p15_invariant_check(&r, why, sizeof(why)) == P15_INV_CLOSED, "flow books restored: closed again");
+
 	r.files = 0;
 	r.filec[P15_FC_FREE_RUN] = 99;
 	EXPECT(p15_invariant_check(&r, why, sizeof(why)) == P15_INV_CLOSED, "without file identity its books are not read");

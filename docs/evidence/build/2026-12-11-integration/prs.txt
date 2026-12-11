@@ -1,0 +1,19 @@
+Open PRs on 2026-12-11 (from GitHub's refs/pull/N/head and /merge; the PR API was not reachable from this session)
+PR | branch | head | base (first parent of refs/pull/N/merge)
+#107 | docs/state-2026-11-19 | 163f415fd6f1 | main
+#90 | capture/flow-programs | baa1d07ef93d | main
+#91 | feat/graph-flow-edges | 2131d21add0c | capture/flow-programs (at 13c46f82e1ea, an earlier head of #90)
+#99 | net/socket-join | 26a360282198 | feat/graph-flow-edges
+#105 | dragon/demo | 1866be04ad8d | net/socket-join
+#106 | dragon/workloads | 389375352314 | dragon/demo
+#108 | feat/graph-story-viewer | 7aa4591669f4 | dragon/workloads
+#95 | dragon/detach-fix | 011adb4b222b | capture/flow-programs (at 13c46f82e1ea, an earlier head of #90)
+#97 | bench/soak-flow-stats | de9ca5b7ce83 | dragon/detach-fix
+#98 | bench/flow-cost-witness | acb0b5aac09a | dragon/detach-fix
+#100 | dragon/open-detach | 477f45560f97 | dragon/detach-fix
+#101 | dragon/canary | b493893d09fc | dragon/open-detach
+#102 | dragon/file-map-size | e2f83011a947 | dragon/canary
+#103 | dragon/disk-space | 7151a86b996c | dragon/file-map-size
+#104 | dragon/flow-ring | d6793821b3fe | dragon/disk-space
+
+main at b5331c23c004

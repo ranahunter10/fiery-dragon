@@ -1,0 +1,3 @@
+clang -Werror build + C tests rc=0
+C tests under ASan+UBSan rc=0
+queue under TSan rc=0

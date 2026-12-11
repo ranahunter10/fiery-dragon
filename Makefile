@@ -56,11 +56,11 @@ LDLIBS     := $(LIBBPF_A) -lelf -lz
 SMOKE := $(OUT)/core_smoke $(OUT)/load_check $(OUT)/empty.bpf.o $(OUT)/rb_size $(OUT)/net_probe $(OUT)/sliceb_probe
 SPINE := $(OUT)/p15-spine $(OUT)/test_selftest $(OUT)/test_wal $(OUT)/test_exitcodes $(OUT)/test_records \
          $(OUT)/hook_cost $(OUT)/p15d $(OUT)/p15w-inspect $(OUT)/test_queue $(OUT)/test_config $(OUT)/test_run \
-         $(OUT)/test_snapshot $(OUT)/test_counters $(OUT)/rw_hook_cost $(OUT)/flow_cost $(OUT)/prim_cost $(OUT)/open_sections $(OUT)/path_walk $(OUT)/crc32c_bench
+         $(OUT)/test_snapshot $(OUT)/test_counters $(OUT)/test_open_iter $(OUT)/rw_hook_cost $(OUT)/flow_cost $(OUT)/prim_cost $(OUT)/open_sections $(OUT)/path_walk $(OUT)/crc32c_bench
 DAEMON_COMMON := daemon/records.c daemon/selftest.c daemon/counters.c
 WAL_SRC := daemon/wal.c daemon/crc32c.c
-P15D_SRC := daemon/p15d.c daemon/config.c daemon/run.c daemon/queue.c daemon/drain.c daemon/writer.c daemon/loader.c \
-            daemon/selftest_net.c daemon/selftest_file.c daemon/snapshot.c daemon/snapshot_frame.c \
+P15D_SRC := daemon/p15d.c daemon/config.c daemon/run.c daemon/queue.c daemon/drain.c daemon/writer.c daemon/loader.c daemon/barrier.c daemon/canary.c daemon/selfcheck.c daemon/space.c \
+            daemon/selftest_net.c daemon/selftest_file.c daemon/selftest_flow.c daemon/snapshot.c daemon/snapshot_frame.c \
             $(DAEMON_COMMON) $(WAL_SRC)
 # provenance for the WAL header (ADR-0007): the daemon's commit and the vendored bpftool's tag
 GIT_COMMIT := $(shell git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)
@@ -147,9 +147,19 @@ $(OUT)/test_queue: daemon/tests/test_queue.c daemon/queue.c daemon/queue.h | $(O
 	$(CC) $(CFLAGS) $(LDFLAGS) daemon/tests/test_queue.c daemon/queue.c -lpthread -o $@
 
 $(OUT)/test_run: daemon/tests/test_run.c daemon/run.c daemon/writer.c daemon/drain.c daemon/queue.c daemon/config.c \
-                 daemon/records.c daemon/counters.c $(WAL_SRC) daemon/*.h $(LIBBPF_A) | $(OUT)
+                 daemon/records.c daemon/counters.c daemon/canary.c daemon/selfcheck.c daemon/space.c $(WAL_SRC) daemon/*.h $(LIBBPF_A) | $(OUT)
 	$(CC) $(CFLAGS) $(LDFLAGS) daemon/tests/test_run.c daemon/run.c daemon/writer.c daemon/drain.c daemon/queue.c \
-	  daemon/config.c daemon/records.c daemon/counters.c $(WAL_SRC) $(LDLIBS) -lpthread -o $@
+	  daemon/config.c daemon/records.c daemon/counters.c daemon/canary.c daemon/selfcheck.c daemon/space.c $(WAL_SRC) $(LDLIBS) -lpthread -o $@
+
+$(OUT)/test_space: daemon/tests/test_space.c daemon/space.c daemon/*.h | $(OUT)
+	$(CC) $(CFLAGS) $(LDFLAGS) daemon/tests/test_space.c daemon/space.c -o $@
+
+$(OUT)/test_canary: daemon/tests/test_canary.c daemon/canary.c daemon/run.c daemon/queue.c daemon/*.h $(OUT)/spine.skel.h $(LIBBPF_A) | $(OUT)
+	$(CC) $(CFLAGS) $(LDFLAGS) daemon/tests/test_canary.c daemon/canary.c daemon/run.c daemon/queue.c $(LDLIBS) -lpthread -o $@
+
+# Root: loads the shipped object's map iterator alone and runs it over planted entries (it_p15d case 20).
+$(OUT)/test_open_iter: daemon/tests/test_open_iter.c daemon/counters.c daemon/*.h bpf/include/*.h $(OUT)/file.skel.h $(LIBBPF_A) | $(OUT)
+	$(CC) $(CFLAGS) $(LDFLAGS) daemon/tests/test_open_iter.c daemon/counters.c $(LDLIBS) -o $@
 
 $(OUT)/test_counters: daemon/tests/test_counters.c daemon/counters.c daemon/*.h $(OUT)/spine.skel.h $(LIBBPF_A) | $(OUT)
 	$(CC) $(CFLAGS) $(LDFLAGS) daemon/tests/test_counters.c daemon/counters.c $(LDLIBS) -o $@
@@ -166,6 +176,11 @@ $(OUT)/test_wal: daemon/tests/test_wal.c $(WAL_SRC) daemon/wal.h daemon/crc32c.h
 # What p15d's CRC32C costs per byte, table against the CPU's instruction (bench/crc32c/, E-0215)
 $(OUT)/crc32c_bench: bench/crc32c/crc32c_bench.c daemon/crc32c.c daemon/crc32c.h | $(OUT)
 	$(CC) $(CFLAGS) $(LDFLAGS) bench/crc32c/crc32c_bench.c daemon/crc32c.c -o $@
+
+# What each step of p15d's user-space path costs per record (bench/p15d_path/)
+$(OUT)/p15d_path: bench/p15d_path/p15d_path.c $(WAL_SRC) daemon/queue.c daemon/records.c daemon/wal.h daemon/queue.h \
+		daemon/records.h schema/generated/p15_records.h | $(OUT)
+	$(CC) $(CFLAGS) $(LDFLAGS) bench/p15d_path/p15d_path.c $(WAL_SRC) daemon/queue.c daemon/records.c -lpthread -o $@
 
 $(OUT)/test_exitcodes: daemon/tests/test_exitcodes.c daemon/exitcodes.h | $(OUT)
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
@@ -188,7 +203,7 @@ it-pyreader: $(OUT)/wal_fixture
 	P15_WAL_FIXTURE=$(OUT)/wal_fixture_run python3 -m unittest -v python/tests/it_wal_c.py
 
 test-c: $(OUT)/test_selftest $(OUT)/test_wal $(OUT)/test_exitcodes $(OUT)/test_records $(OUT)/test_queue \
-        $(OUT)/test_config $(OUT)/test_run $(OUT)/test_snapshot $(OUT)/test_counters must-check-test
+        $(OUT)/test_config $(OUT)/test_run $(OUT)/test_snapshot $(OUT)/test_counters $(OUT)/test_canary $(OUT)/test_space must-check-test
 	$(OUT)/test_selftest
 	$(OUT)/test_wal
 	$(OUT)/test_exitcodes
@@ -198,6 +213,8 @@ test-c: $(OUT)/test_selftest $(OUT)/test_wal $(OUT)/test_exitcodes $(OUT)/test_r
 	$(OUT)/test_run
 	$(OUT)/test_snapshot
 	$(OUT)/test_counters
+	$(OUT)/test_canary
+	$(OUT)/test_space
 
 # The queue's producer and consumer threads under ThreadSanitizer (ADR-0017 layer 2, ADR-0019 G3.4).
 test-c-tsan: | $(OUT)
@@ -207,7 +224,7 @@ test-c-tsan: | $(OUT)
 	$(OUT)/tsan/test_queue
 
 # p15d end to end (root): a short run with a workload, then the WAL checked by p15w-inspect.
-it-p15d: $(OUT)/p15d $(OUT)/p15w-inspect
+it-p15d: $(OUT)/p15d $(OUT)/p15w-inspect $(OUT)/test_open_iter
 	daemon/tests/it_p15d.sh $(OUT)
 
 # The same C tests under AddressSanitizer and UndefinedBehaviorSanitizer: any leak,
@@ -225,6 +242,9 @@ test-c-asan: $(LIBBPF_A) $(OUT)/spine.skel.h | $(OUT)
 	$(CC) $(CFLAGS) $(ASAN) $(LDFLAGS) daemon/tests/test_snapshot.c daemon/snapshot_frame.c daemon/records.c \
 	  -o $(OUT)/asan/test_snapshot
 	$(CC) $(CFLAGS) $(ASAN) $(LDFLAGS) daemon/tests/test_counters.c daemon/counters.c $(LDLIBS) -o $(OUT)/asan/test_counters
+	$(CC) $(CFLAGS) $(ASAN) $(LDFLAGS) daemon/tests/test_canary.c daemon/canary.c daemon/run.c daemon/queue.c $(LDLIBS) -lpthread \
+	  -o $(OUT)/asan/test_canary
+	$(CC) $(CFLAGS) $(ASAN) $(LDFLAGS) daemon/tests/test_space.c daemon/space.c -o $(OUT)/asan/test_space
 	$(OUT)/asan/test_queue
 	$(OUT)/asan/test_config
 	$(OUT)/asan/test_wal
@@ -233,6 +253,8 @@ test-c-asan: $(LIBBPF_A) $(OUT)/spine.skel.h | $(OUT)
 	$(OUT)/asan/test_records
 	$(OUT)/asan/test_snapshot
 	$(OUT)/asan/test_counters
+	$(OUT)/asan/test_canary
+	$(OUT)/asan/test_space
 
 # ADR-0019 G2.2: no exit(), _exit() or abort() in daemon/ outside the sites marked "exit-ok".
 exit-check:

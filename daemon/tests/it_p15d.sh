@@ -42,6 +42,12 @@ echo "network capture and file identity: $([ $NET_OK = 1 ] && echo on || echo 'o
 storm() { local ps=(); for _ in $(seq "$1"); do /bin/true & ps+=($!); done; wait "${ps[@]}"; }   # not a bare wait: p15d is a job too
 # p15d prints code=start once its hooks are attached and both self-tests passed: wait for that,
 # not for a fixed time, so a slow start never hides events from the test (E-0089 follow-up)
+# stopwait PID: stop p15d once the case's workload is done, and take its exit code. The cases below
+# that run a workload beside p15d used a fixed --duration, which on the VM a workload could outlive:
+# its sleeps can wake up to a second late (E-0317), so the last steps fell after p15d had stopped
+# (case 28: "0 of the last 100"; case 30: the victim's last files, E-0318). They now run with a
+# safety cap and are stopped here, after the workload, whatever its pace.
+stopwait() { kill -INT "$1" 2>/dev/null; wait "$1"; }
 started() { for _ in $(seq 150); do grep -q code=start "$1" 2>/dev/null && return 0; sleep 0.1; done; echo "  FAIL p15d did not start within 15 s: $(cat "$1")"; return 1; }
 # the run's EXEC records of /bin/true, and the kernel's skips from the last STATS (ADR-0020)
 true_execs() { PYTHONPATH=python "$PY" -c "
@@ -252,18 +258,21 @@ if [ "$NET_OK" = 1 ]; then
 D9=$(mktemp -d /tmp/p15d-it9-XXXXXX); D9=$(realpath "$D9")
 printf 'held\n' > "$D9/held"; printf 'again\n' > "$D9/again"
 # opened before p15d starts, held on fd 3, stdin a pipe: only the FD pass can name them
-( exec 3<"$D9/held"; exec sleep 6 ) < <(exec sleep 6) &
+# It lives until killed below: a fixed 6 s life ended before p15d's opening snapshot when p15d's
+# start took longer on the VM (the holder gone, no FD row: E-0319).
+( exec 3<"$D9/held"; exec sleep 300 ) < <(exec sleep 30) &   # fd 0 stays a pipe after its writer ends
 holder=$!
 sleep 0.3
 # segments of 1 s: each opening snapshot repeats the FD pass and starts a new facts epoch, so a
 # file opened in two segments has its facts in both (ADR-0007's self-describing segments, E-0160)
-"$B/p15d" --wal-dir "$T/c9" --duration 4 --stats-ms 200 --rotate-s 1 2>"$T/c9.err" &
+"$B/p15d" --wal-dir "$T/c9" --duration 120 --stats-ms 200 --rotate-s 1 2>"$T/c9.err" &
 pid=$!
 if started "$T/c9.err"; then
     sleep 0.3; cat "$D9/held" "$D9/again" >/dev/null; kill $holder 2>/dev/null; wait $holder 2>/dev/null
-    sleep 2.2; cat "$D9/again" >/dev/null
+    sleep 2.2; cat "$D9/again" >/dev/null                         # at least one rotation later
 fi
-wait $pid; rc=$?
+kill $holder 2>/dev/null; wait $holder 2>/dev/null
+stopwait $pid; rc=$?
 RUN=$T/c9; inspect -v >"$T/c9.txt"; irc=$?
 row=$(grep -E "FD .* tgid=$holder .* snap=0 fd=3 " "$T/c9.txt" | head -1)
 echo "$row" | sed 's/^ *//' | cut -c1-240
@@ -366,6 +375,459 @@ print(len(opens), len(walked), missing, named, len(closes), sum(1 for r in close
     check "[ \"\${n_close:-0}\" -gt 0 ] && [ \"$n_close\" = \"$n_same\" ]" "every CLOSE of those opens names the OPEN's object, not 0"
 else
     echo "  SKIP (file identity not loadable here; CI and the VM run it)"
+fi
+
+echo "case 13: --flow: a known workload's reads, writes, sends and receives become FLOW records (ADR-0005, step 2b) [t+${SECONDS}s]"
+if [ "$NET_OK" = 1 ]; then
+    D13=$(mktemp -d /tmp/p15d-it13-XXXXXX); D13=$(realpath "$D13")
+    "$B/p15d" --wal-dir "$T/c13" --flow --duration 120 --stats-ms 200 2>"$T/c13.err" &
+    pid=$!
+    if started "$T/c13.err"; then
+        # one process, known sizes: a 12345-byte write and read of a file, a 7-byte writev and
+        # readv, 3331 bytes through a pipe, and over a TCP loopback pair 321 bytes by write() (a vfs
+        # call on a socket: the tracepoint's SEND alone), 222 by send(), received with MSG_WAITALL,
+        # and one MSG_PEEK receive. It prints its pid for the checks.
+        wl=$("$PY" - "$D13" <<'WL'
+import os, socket, sys
+d = sys.argv[1]
+fd = os.open(d + "/w", os.O_CREAT | os.O_RDWR, 0o600)
+assert os.write(fd, b"x" * 12345) == 12345
+os.lseek(fd, 0, 0); assert len(os.read(fd, 12345)) == 12345
+assert os.writev(fd, [b"abc", b"defg"]) == 7
+os.lseek(fd, 12345, 0); assert os.readv(fd, [bytearray(3), bytearray(4)]) == 7
+os.close(fd)
+r, w = os.pipe(); assert os.write(w, b"p" * 3331) == 3331; assert len(os.read(r, 3331)) == 3331
+srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+c = socket.create_connection(srv.getsockname()); s, _ = srv.accept()
+assert os.write(c.fileno(), b"s" * 321) == 321
+assert c.send(b"t" * 222) == 222
+assert len(s.recv(10, socket.MSG_PEEK)) > 0
+assert len(s.recv(543, socket.MSG_WAITALL)) == 543
+print(os.getpid())
+WL
+)
+    fi
+    stopwait $pid; rc=$?
+    RUN=$T/c13; inspect >"$T/c13.txt"; irc=$?
+    c13=$(PYTHONPATH=python "$PY" -c "
+import sys; from pathlib import Path; from p15 import wal
+from p15 import records as R
+g = R.gen
+run = wal.read_run(Path(sys.argv[1])); me = int(sys.argv[2] or 0)
+bulk = list(run.ring_records(1))
+fl = [r for r in bulk if r.name == 'FLOW' and r.h['tgid'] == me]
+k = lambda kind, n, ff=0: sum(1 for r in fl if r.f['kind'] == kind and r.f['bytes'] == n and (r.f['fflags'] & ff) == ff)
+files = [r for r in bulk if r.name == 'FILE' and r.h['tgid'] == me]
+nets = {r.f['sock_cookie'] for r in bulk if r.name == 'NET' and r.h['tgid'] == me and r.f['op'] in (1, 2)}
+joined = sum(1 for r in files if r.f['seen'] == 5 and r.f.get('sock_cookie', 0) in nets)
+st = [r for r in run.ring_records(2) if r.name == 'FLOW_STATS'][-1].f
+print(k(1, 12345), k(2, 12345), k(2, 7, g.FF_VECTORED), k(1, 7, g.FF_VECTORED), k(2, 3331), k(1, 3331),
+      k(4, 321), k(4, 222), sum(r.f['bytes'] for r in fl if r.f['kind'] == 3 and not r.f['fflags'] & g.FF_PEEK),
+      sum(1 for r in fl if r.f['kind'] == 3 and r.f['fflags'] & g.FF_PEEK), k(2, 321),
+      sum(1 for r in files if r.f['seen'] == 3), sum(1 for r in files if r.f['seen'] == 5),
+      sum(1 for r in fl if r.f['first_ts'] > r.f['last_ts']), sum(1 for r in fl if r.f['fflags'] & g.FF_START_UNKNOWN),
+      st['v_owned_by_sock'], st['flow_invalid'], st['flow_lost'], st['file_lost'], st['flow_missed'], st['v_release_none'], joined, len(nets))" \
+      "$(ls -d "$T"/c13/*/ | head -1)" "${wl:-0}")
+    read -r rd12 wr12 wv7 rv7 pw99 pr99 snd321 snd222 rcvb peek wr321 f_io f_net rev unk own inv flost filost miss relnone joined nnet <<<"$c13"
+    echo "  workload pid ${wl:-?}: READ/WRITE 12345 $rd12/$wr12, readv/writev 7 $rv7/$wv7, pipe 3331 $pr99/$pw99; SEND 321 $snd321, 222 $snd222; RECV bytes $rcvb, PEEK $peek; FILE seen io $f_io, net $f_net; vfs on a socket $own"
+    check "[ $rc -eq 0 ] && [ $irc -eq 0 ] && grep -q 'END: exit 0, state 0, invariant 1' $T/c13.txt" "--flow: exit 0, WAL valid in both readers, RUNNING, books B1-B5 closed (rc $rc)"
+    check "[ -n \"${wl:-}\" ] && [ \"$rd12\" = 1 ] && [ \"$wr12\" = 1 ]" "the 12345-byte write and read are one WRITE and one READ"
+    check "[ \"$wv7\" = 1 ] && [ \"$rv7\" = 1 ]" "writev and readv are one WRITE and one READ each, flagged VECTORED"
+    check "[ \"$pw99\" = 1 ] && [ \"$pr99\" = 1 ]" "the pipe's 3331 bytes are one WRITE and one READ"
+    check "[ \"$snd321\" = 1 ] && [ \"$snd222\" = 1 ] && [ \"$wr321\" = 0 ]" "the socket's write() is one SEND, not also a WRITE (review V2); send() is one SEND"
+    check "[ \"${own:-0}\" -ge 1 ]" "  ... the vfs hook counted the socket call as owned by the socket ($own)"
+    check "[ \"$rcvb\" = 543 ] && [ \"${peek:-0}\" -ge 1 ]" "the receiver's RECVs add up to the 543 bytes sent, and the peek is flagged PEEK"
+    check "[ \"${f_io:-0}\" -ge 2 ] && [ \"${f_net:-0}\" -ge 1 ]" "FILE records for the pipe's two ends (first I/O) and the sockets (network)"
+    check "[ \"${nnet:-0}\" = 2 ] && [ \"${joined:-0}\" = 2 ]" "both TCP ends' FILE carry the cookie of their CONNECT and ACCEPT (ADR-0032; $joined of 2, NET cookies $nnet)"
+    check "[ \"$rev\" = 0 ] && [ \"$unk\" = 0 ]" "every FLOW starts before it ends, and no start time was lost"
+    check "[ \"$inv\" = 0 ] && [ \"$flost\" = 0 ] && [ \"$filost\" = 0 ] && [ \"$miss\" = 0 ]" "FLOW_STATS: none refused, none lost to the ring, no kernel skips"
+    check "[ \"$relnone\" = 0 ]" "FLOW_STATS: every return found its call in its task's count (v_release_none ${relnone:-?})"
+    st13=$(PYTHONPATH=python "$PY" -c "
+import sys; from pathlib import Path; from p15 import wal
+print(wal.read_run(Path(sys.argv[1])).segments[0].meta.get('selftest.result', ''))" "$(ls -d "$T"/c13/*/ | head -1)")
+    check "case \"$st13\" in *flow*) true;; *) false;; esac" "the flow self-test ran at load and passed (selftest.result: $st13)"
+    rm -rf "$D13"
+else
+    echo "  SKIP (file identity not loadable here; CI and the VM run it)"
+fi
+
+echo "case 14: --flow with the first FILE of every file lost (--test-flow-file-fail-first): counted, DEGRADED, retried [t+${SECONDS}s]"
+if [ "$NET_OK" = 1 ]; then
+    "$B/p15d" --wal-dir "$T/c14" --flow --test-flow-file-fail-first --duration 120 --stats-ms 200 2>"$T/c14.err" &
+    pid=$!
+    if started "$T/c14.err"; then
+        # three transfers on each end of a pipe and of a socketpair: the first finds its FILE lost,
+        # the second registers the end again and writes its FILE, the third reuses it
+        wl=$("$PY" - <<'WL'
+import os, socket
+r, w = os.pipe()
+a, b = socket.socketpair()
+for _ in range(3):
+    assert os.write(w, b"p" * 1009) == 1009
+    assert len(os.read(r, 1009)) == 1009
+    assert a.send(b"s" * 503) == 503
+    assert len(b.recv(503, socket.MSG_WAITALL)) == 503
+print(os.getpid())
+WL
+)
+    fi
+    stopwait $pid; rc=$?
+    RUN=$T/c14; inspect >"$T/c14.txt"; irc=$?
+    c14=$(PYTHONPATH=python "$PY" -c "
+import sys; from pathlib import Path; from p15 import wal
+run = wal.read_run(Path(sys.argv[1])); me = int(sys.argv[2] or 0)
+bulk = list(run.ring_records(1))
+filed = {r.f['fid'] for r in bulk if r.name == 'FILE'}
+out = []
+# the pipe's write and read ends (1009 bytes each), the socketpair's send and receive ends (503): by size
+# too, since the interpreter's own reads of its modules and its write of the pid are FLOWs of this pid
+for kind, n in ((2, 1009), (1, 1009), (4, 503), (3, 503)):
+    fl = sorted((r for r in bulk if r.name == 'FLOW' and r.h['tgid'] == me and r.f['kind'] == kind and r.f['bytes'] == n),
+                key=lambda r: r.f['last_ts'])
+    f = [r.f['fid'] for r in fl]
+    out.append(int(len(f) == 3 and f[0] not in filed and f[1] == f[2] and f[1] != f[0] and f[1] in filed))
+st = [r for r in run.ring_records(2) if r.name == 'FLOW_STATS'][-1].f
+print(*out, st['file_lost'], st['flow_lost'], st['flow_invalid'])" "$(ls -d "$T"/c14/*/ | head -1)" "${wl:-0}")
+    read -r e_pw e_pr e_ss e_sr filost flost inv <<<"$c14"
+    echo "  workload pid ${wl:-?}: lost-then-retried ends: pipe write $e_pw, read $e_pr, send $e_ss, receive $e_sr; FILE lost $filost"
+    check "[ $rc -eq 3 ] && [ $irc -eq 0 ] && grep -q 'END: exit 3, state 1, invariant 1' $T/c14.txt" "a lost FILE: exit 3, the run DEGRADED, the books still closed, the WAL valid (rc $rc)"
+    check "[ \"$e_pw\" = 1 ] && [ \"$e_pr\" = 1 ] && [ \"$e_ss\" = 1 ] && [ \"$e_sr\" = 1 ]" "each end: its first FLOW names an id with no FILE; its next two name a new id, whose FILE was written (the retry, review V3)"
+    check "[ \"${filost:-0}\" -ge 4 ] && [ \"$flost\" = 0 ] && [ \"$inv\" = 0 ]" "FLOW_STATS: the four planted losses (and others') counted as file_lost, no FLOW lost, none refused"
+else
+    echo "  SKIP (file identity not loadable here; CI and the VM run it)"
+fi
+
+echo "case 15: no grace period at the end (--test-barrier-fail): the run says its end counts are not exact [t+${SECONDS}s]"
+"$B/p15d" --wal-dir "$T/c15" $NET --duration 1 --test-barrier-fail 1 2>"$T/c15.err"; rc=$?
+RUN=$T/c15; inspect >"$T/c15.txt" 2>&1; irc=$?
+check "[ $rc -eq 3 ] && [ $irc -eq 0 ]" "exit 3 (DEGRADED), WAL valid (p15d $rc, inspect $irc)"
+check "grep -q 'END: exit 3, state 1, invariant 1' $T/c15.txt && grep -q 'the end counts are not exact' $T/c15.txt" "END: DEGRADED, the books still close, the reason says the end counts are not exact"
+check "grep -q 'code=barrier' $T/c15.err" "  ... and the log has the barrier's error, never a silent wait"
+
+echo "case 16: --flow with three calls held open across the detach: a read, a write and a readv (p15_flow.h) [t+${SECONDS}s]"
+if [ "$NET_OK" = 1 ]; then
+    held() {   # held NAME MODE [p15d options]: one run with the holder; MODE released feeds the read in the pause
+        local name=$1 mode=$2; shift 2
+        rm -f "$T/c16-hold.json"
+        "$B/p15d" --wal-dir "$T/$name" --flow --duration 4 --stats-ms 200 "$@" 2>"$T/$name.err" &
+        pid=$!
+        hpid=
+        if started "$T/$name.err"; then
+            "$PY" daemon/tests/it_flow_open.py hold "$T" & hpid=$!
+            for _ in $(seq 100); do [ -s "$T/c16-hold.json" ] && break; sleep 0.1; done
+            if [ "$mode" = released ]; then
+                for _ in $(seq 200); do grep -q 'code=test_pause phase=flow_cut' "$T/$name.err" 2>/dev/null && break; sleep 0.05; done
+                kill -USR1 "$hpid"
+            fi
+        fi
+        wait $pid; rc=$?
+        [ -n "$hpid" ] && kill -TERM "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null
+        RUN=$T/$name; inspect >"$T/$name.txt"; irc=$?
+        check "[ $rc -eq 0 ] && [ $irc -eq 0 ] && [ -s $T/c16-hold.json ]" "exit 0, WAL valid, the holder ran (p15d $rc, inspect $irc)"
+        check "grep -q 'END: exit 0, state 0, invariant 1' $T/$name.txt" "END: exit 0, RUNNING, the books close with calls open at the detach"
+        while IFS= read -r line; do
+            case "$line" in ok\ *) ok "${line#ok }";; FAIL\ *) bad "${line#FAIL }";; *) bad "unexpected checker output: $line";; esac
+        done < <(PYTHONPATH=python "$PY" daemon/tests/it_flow_open.py check "$(ls -d "$T/$name"/*/ | head -1)" "$T" "$mode" 2>&1)
+        [ $fail -eq 0 ] || grep -E "code=(end|barrier|fail)" "$T/$name.err" | tail -3
+    }
+    held c16 held
+    echo "case 17: --flow with the held read released between the count and the detach (--test-flow-cut-pause-ms) [t+${SECONDS}s]"
+    held c17 released --test-flow-cut-pause-ms 1500
+else
+    echo "  SKIP (the flow programs are not loadable here; CI and the VM run cases 16 and 17)"
+fi
+
+echo "case 18: three opens whose session return never runs, as a detach in flight leaves them (--test-open-end-mode 1; p15_file.h) [t+${SECONDS}s]"
+if [ "$NET_OK" = 1 ]; then
+    # $1 name, $2 mode (lost | claimed), then p15d's extra options
+    open_end() {
+        local name=$1 mode=$2 hpid pid rc irc line; shift 2
+        rm -rf "$T/$name.pid" "$T/$name.opened" "$T/$name.late"
+        "$PY" daemon/tests/it_open_end.py hold "$T" "$name" & hpid=$!
+        for _ in $(seq 100); do [ -s "$T/$name.pid" ] && break; sleep 0.1; done
+        "$B/p15d" --wal-dir "$T/$name" --duration 4 --stats-ms 200 --test-open-end-tgid "$hpid" "$@" 2>"$T/$name.err" &
+        pid=$!
+        if started "$T/$name.err"; then
+            kill -USR1 "$hpid"
+            for _ in $(seq 100); do [ -d "$T/$name.opened" ] && break; sleep 0.1; done
+            if [ "$mode" = claimed ]; then
+                for _ in $(seq 200); do grep -q 'code=test_pause phase=flow_cut' "$T/$name.err" 2>/dev/null && break; sleep 0.05; done
+                kill -USR2 "$hpid"
+                for _ in $(seq 100); do [ -d "$T/$name.late" ] && break; sleep 0.1; done
+            fi
+        fi
+        wait $pid; rc=$?
+        kill -TERM "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null   # only now: the three files stay open to the end
+        RUN=$T/$name; inspect >"$T/$name.txt"; irc=$?
+        check "[ $rc -eq 0 ] && [ $irc -eq 0 ] && [ -d $T/$name.opened ]" "exit 0, WAL valid, the helper opened its files (p15d $rc, inspect $irc)"
+        check "grep -q 'END: exit 0, state 0, invariant 1' $T/$name.txt" "END: exit 0, RUNNING, the session's book closes"
+        while IFS= read -r line; do
+            case "$line" in ok\ *) ok "${line#ok }";; FAIL\ *) bad "${line#FAIL }";; *) bad "unexpected checker output: $line";; esac
+        done < <(PYTHONPATH=python "$PY" daemon/tests/it_open_end.py check "$(ls -d "$T/$name"/*/ | head -1)" "$T" "$name" "$mode" 2>&1)
+        [ $fail -eq 0 ] || grep -E "code=(end|barrier|fail)" "$T/$name.err" | tail -3
+    }
+    open_end c18 lost --test-open-end-mode 1
+    echo "case 19: three opens counted before their return runs, and two opens after the gate (--test-open-end-mode 2) [t+${SECONDS}s]"
+    open_end c19 claimed --test-open-end-mode 2 --test-flow-cut-pause-ms 1500
+else
+    echo "  SKIP (file identity not loadable here; CI and the VM run cases 18 and 19)"
+fi
+
+echo "case 20: the end's iterator over planted open-file entries: it claims the opens in flight, once [t+${SECONDS}s]"
+if "$B/test_open_iter" >"$T/c20.txt" 2>&1; then
+    ok "$(tail -1 "$T/c20.txt")"
+elif grep -q '^SKIP' "$T/c20.txt"; then
+    if [ "${P15_IT_NET:-auto}" = 1 ]; then bad "the iterator could not be loaded here, and P15_IT_NET=1 requires it: $(tail -1 "$T/c20.txt")"
+    else echo "  $(tail -1 "$T/c20.txt")"; fi
+else
+    bad "test_open_iter: $(grep -m3 FAIL "$T/c20.txt" | tr '\n' ' ')"
+fi
+
+# The self-check (ADR-0019 G4.4; canary.h, selfcheck.h). selfrec prints, from a run's daemon ring:
+#   <SELF_STATS: runs missed late unfinished links link_checks links_missing want> then one word per
+#   CANARY_MISS: R:<want>:<seen> (a record missing), L:<late_ms> (late), K:<index>:<name> (a link)
+selfrec() { PYTHONPATH=python "$PY" -c "
+import sys; from pathlib import Path; from p15 import wal
+d = list(wal.read_run(Path(sys.argv[1])).ring_records(2))
+s = [r for r in d if r.name == 'SELF_STATS']
+out = [str(s[-1].f[k]) for k in ('canary_runs', 'canary_missed', 'canary_late', 'canary_unfinished', 'links', 'link_checks', 'links_missing', 'canary_want')] if s else ['-'] * 8
+for r in d:
+    if r.name == 'CANARY_MISS':
+        f = r.f
+        out.append({1: f'R:{f[\"want\"]}:{f[\"seen\"]}', 2: f'L:{f[\"late_ms\"]}'}.get(f['kind'], 'K:%d:%s' % (f['link_index'], bytes(f['link_name']).rstrip(b'\\0').decode())))
+print(' '.join(out))" "$(ls -d "$1"/*/ | head -1)"; }
+selfrun() { local name=$1; shift; "$B/p15d" --wal-dir "$T/$name" $NET "$@" 2>"$T/$name.err"; rc=$?; RUN=$T/$name; inspect >"$T/$name.txt" 2>&1; irc=$?
+    read -r s_runs s_missed s_late s_unf s_links s_checks s_gone s_want s_miss <<<"$(selfrec "$T/$name")"; }
+# selfrun_until NAME PATTERN ARGS...: as selfrun, but p15d runs until its log matches PATTERN (the
+# verdict the case stages), 60 s at most, then is stopped. A fixed duration let the VM's late
+# wake-ups push the only verdict past the end of the run (case 23 in a mutant run, E-0320).
+selfrun_until() { local name=$1 pat=$2 p; shift 2; "$B/p15d" --wal-dir "$T/$name" $NET --duration 120 "$@" 2>"$T/$name.err" & p=$!
+    for _ in $(seq 600); do grep -qE "$pat" "$T/$name.err" 2>/dev/null && break; kill -0 $p 2>/dev/null || break; sleep 0.1; done
+    stopwait $p; rc=$?; RUN=$T/$name; inspect >"$T/$name.txt" 2>&1; irc=$?
+    read -r s_runs s_missed s_late s_unf s_links s_checks s_gone s_want s_miss <<<"$(selfrec "$T/$name")"; }
+
+echo "case 21: the canary every second for 8 s: each one's records arrive, and every link is checked every tick (ADR-0019 G4.4) [t+${SECONDS}s]"
+selfrun c21 --canary-s 1 --duration 8   # 8 s: at least two verdicts even when the VM wakes p15d late
+echo "  canaries $s_runs (missed $s_missed, late $s_late, unfinished $s_unf), want mask $s_want; links $s_links, checks $s_checks, gone $s_gone"
+check "[ $rc -eq 0 ] && [ $irc -eq 0 ] && grep -q 'END: exit 0, state 0, invariant 1' $T/c21.txt" "exit 0, WAL valid, RUNNING (p15d $rc, inspect $irc)"
+check "[ \"\${s_runs:-0}\" -ge 2 ] && [ \"$s_missed\" = 0 ] && [ \"$s_late\" = 0 ] && [ -z \"$s_miss\" ]" "at least two canaries got a verdict, none missed, none late, no CANARY_MISS record"
+check "[ \"\${s_links:-0}\" -ge 4 ] && [ \"\${s_checks:-0}\" -ge \"\${s_links:-1}\" ] && [ \"$s_gone\" = 0 ]" "every link checked, none gone"
+if [ "$NET_OK" = 1 ]; then
+    check "[ \"$s_want\" = 111 ]" "with file identity on, a canary must also cause its OPEN and runs of the open session and of file free (want 111 = 0x6f)"
+else
+    check "[ \"$s_want\" = 7 ]" "spine only: a canary must cause its FORK, EXEC and EXIT (want 7)"
+fi
+
+echo "case 22: a canary whose EXEC is never seen (--test-canary-blind 2): counted, logged, CANARY_MISS, DEGRADED [t+${SECONDS}s]"
+selfrun_until c22 'code=canary_miss .*records missing' --canary-s 1 --test-canary-blind 2
+check "[ $rc -eq 3 ] && [ $irc -eq 0 ] && grep -q 'END: exit 3, state 1, invariant 1' $T/c22.txt" "exit 3 (DEGRADED), WAL valid, the books still close: only the canary sees it (p15d $rc)"
+check "[ \"\${s_missed:-0}\" -ge 1 ] && case \" $s_miss \" in *' R:'*) true;; *) false;; esac" "SELF_STATS counts the miss and a CANARY_MISS record of kind RECORD is written ($s_miss)"
+check "PYTHONPATH=python $PY -c \"import sys; w, s = map(int, sys.argv[1].split(':')[1:]); sys.exit(0 if w & ~s == 2 else 1)\" \"\$(printf '%s\\n' $s_miss | grep -m1 '^R:')\"" "  ... whose masks say it is the EXEC that is missing"
+check "grep -q 'code=canary_miss' $T/c22.err && grep -q 'records missing, mask 0x2' $T/c22.txt" "  ... the log has the error and END's reason names the mask"
+
+echo "case 23: a stuck drain (3 s after every poll, --test-drain-pause-ms): the canary's records arrive late (ADR-0019 G4's confirmation) [t+${SECONDS}s]"
+# A 3 s pause, so a canary judged at the next poll is 2 s late; the pause's overshoot is excused and
+# its deliberate part does not count as a stall (p15_canary_paused). The run lasts until the LATE
+# verdict is logged (selfrun_until), not a fixed time.
+selfrun_until c23 'code=canary_miss .*records late' --canary-s 1 --test-drain-pause-ms 3000
+echo "  canaries $s_runs (missed $s_missed, late $s_late, unfinished $s_unf); CANARY_MISS: ${s_miss:-none}"
+check "[ $rc -eq 3 ] && [ $irc -eq 0 ] && grep -q 'END: exit 3, state 1, invariant 1' $T/c23.txt" "exit 3 (DEGRADED), WAL valid, nothing lost (p15d $rc)"
+check "[ \"\${s_late:-0}\" -ge 1 ] && [ \"$s_missed\" = 0 ] && case \" $s_miss \" in *' L:'*) true;; *) false;; esac" "counted late, not missed, with a CANARY_MISS record of kind LATE ($s_miss)"
+
+echo "case 24: one of p15d's links closed behind its back (--test-link-close 1): found at the next stats tick [t+${SECONDS}s]"
+selfrun c24 --test-link-close 1 --duration 3
+first=$(sed -n 's/.*code=links n=[0-9]* names=\([^,]*\).*/\1/p' "$T/c24.err")
+check "[ $rc -eq 3 ] && [ $irc -eq 0 ] && grep -q 'END: exit 3, state 1' $T/c24.txt" "exit 3 (DEGRADED), WAL valid (p15d $rc)"
+check "[ \"$s_gone\" = 1 ] && [ -n \"$first\" ] && [ \"$s_miss\" = \"K:0:$first\" ]" "SELF_STATS counts one link gone, and one CANARY_MISS of kind LINK names it ($s_miss)"
+check "grep -q 'code=link_gone' $T/c24.err" "  ... and the log has the error"
+
+echo "case 25: the exec program's link closed with the canary on: the link check names it, and the canary misses its EXEC [t+${SECONDS}s]"
+k=$(sed -n 's/.*code=links n=[0-9]* names=//p' "$T/c24.err" | tr ',' '\n' | grep -n -m1 '^spine_exec$' | cut -d: -f1)
+selfrun_until c25 'code=canary_miss .*records missing' --canary-s 1 --test-link-close "${k:-0}"
+check "[ -n \"$k\" ] && [ $rc -eq 3 ] && [ $irc -eq 0 ] && grep -q 'END: exit 3, state 1, invariant 1' $T/c25.txt" "exit 3 (DEGRADED) with every book closed: a detached program breaks no book (F-05)"
+check "case \" $s_miss \" in *\" K:$((${k:-1} - 1)):spine_exec \"*) true;; *) false;; esac" "the link check names spine_exec ($s_miss)"
+check "[ \"\${s_missed:-0}\" -ge 1 ] && PYTHONPATH=python $PY -c \"import sys; w, s = map(int, sys.argv[1].split(':')[1:]); sys.exit(0 if w & ~s == 2 else 1)\" \"\$(printf '%s\\n' $s_miss | grep -m1 '^R:')\"" "and the canary, on its own evidence, misses exactly its EXEC"
+
+echo "case 26: the open-file map's size comes from the host and is in the header (decision 103) [t+${SECONDS}s]"
+hdr() { PYTHONPATH=python "$PY" -c "
+import sys; from pathlib import Path; from p15 import wal
+m = wal.read_run(Path(sys.argv[1])).segments[0].meta
+print(m.get('config.file_map_entries', '-'), '|', m.get('file_map.sized_by', '-'))" "$(ls -d "$1"/*/ | head -1)"; }
+read -r c26n _ c26by <<<"$(hdr "$T/c21")"
+echo "  not given: $c26n entries, sized by: $c26by"
+check "[ \"\${c26n:-0}\" -ge 65536 ] && [ \"\${c26n:-0}\" -le 4194304 ] && case \"$c26by\" in host:*) true;; *) false;; esac" "without the option the size is computed from the host, at least the old fixed 65,536, and the header says from what"
+"$B/p15d" --wal-dir "$T/c26" $NET --file-map-entries 2048 --duration 1 2>"$T/c26.err"; rc=$?
+read -r c26n _ c26by <<<"$(hdr "$T/c26")"
+check "[ $rc -eq 0 ] && [ \"$c26n\" = 2048 ] && [ \"$c26by\" = option ]" "with --file-map-entries 2048 the header says 2048, sized by the option"
+
+echo "case 27: a full open-file map is a state of the run: one process opens 3000 files into a map of 1024 (F-04) [t+${SECONDS}s]"
+if [ "$NET_OK" = 1 ]; then
+    D27=$(mktemp -d /tmp/p15d-it27-XXXXXX)
+    "$B/p15d" --wal-dir "$T/c27" --file-map-entries 1024 --duration 120 --stats-ms 200 2>"$T/c27.err" &
+    pid=$!
+    if started "$T/c27.err"; then
+        ( ulimit -n 4096; "$PY" -c "
+import os, sys, time
+fds = [os.open(os.path.join(sys.argv[1], 'f%d' % i), os.O_WRONLY | os.O_CREAT, 0o600) for i in range(3000)]
+time.sleep(1)" "$D27" )
+    fi
+    stopwait $pid; rc=$?
+    RUN=$T/c27; inspect >"$T/c27.txt" 2>&1; irc=$?
+    c27=$(PYTHONPATH=python "$PY" -c "
+import sys; from pathlib import Path; from p15 import wal
+fs = [r for r in wal.read_run(Path(sys.argv[1])).ring_records(2) if r.name == 'FILE_STATS'][-1].f
+print(fs['file_map_full'], fs['file_map_entries'])" "$(ls -d "$T"/c27/*/ | head -1)")
+    read -r c27full c27n <<<"$c27"
+    rm -rf "$D27"
+    check "[ $rc -eq 3 ] && [ $irc -eq 0 ] && grep -q 'END: exit 3, state 1, invariant 1' $T/c27.txt" "exit 3 (DEGRADED), WAL valid, every book closed (p15d $rc)"
+    check "[ \"\${c27full:-0}\" -gt 0 ] && [ \"$c27n\" = 1024 ]" "FILE_STATS counts the opens that found the map full ($c27full) and reports its size ($c27n)"
+    check "grep -q 'the open-file map is full' $T/c27.txt" "END's reason says the open-file map is full"
+else
+    echo "  SKIP (file identity not loadable here; CI and the VM run case 27)"
+fi
+
+# The WAL's free-space guard (F-02; daemon/space.h). spacerec prints, from a run's daemon ring:
+#   <levels seen, in order, deduplicated> <last level> <spine_shed> <bulk_shed> <nospace> <fork_shed> <exit_shed>
+spacerec() { PYTHONPATH=python "$PY" -c "
+import sys; from pathlib import Path; from p15 import wal
+ws = [r.f for r in wal.read_run(Path(sys.argv[1])).ring_records(2) if r.name == 'WAL_SPACE']
+lv = []
+for f in ws:
+    if not lv or lv[-1] != f['level']: lv.append(f['level'])
+last = ws[-1] if ws else None
+print(','.join(map(str, lv)) or '-', last['level'] if last else '-', last['spine_shed'] if last else 0,
+      last['bulk_shed'] if last else 0, last['nospace'] if last else 0, last['fork_shed'] if last else 0,
+      last['exit_shed'] if last else 0)" "$(ls -d "$1"/*/ | head -1)"; }
+# the reader's process-tree check (python/p15/reconcile.py, ADR-0023) on a run: its verdict, one word
+treecheck() { PYTHONPATH=python "$PY" -c "
+import sys; from pathlib import Path; from p15 import trace
+print(trace.load(Path(sys.argv[1])).recon.verdict.replace(' ', '_'))" "$(ls -d "$1"/*/ | head -1)"; }
+true_after() { PYTHONPATH=python "$PY" -c "
+import sys; from pathlib import Path; from p15 import wal
+run = wal.read_run(Path(sys.argv[1])); t = int(sys.argv[2])
+print(sum(1 for r in run.ring_records(0) if r.name == 'EXEC' and r.var['filename'] == b'/bin/true' and r.h['ts_ns'] > t))" "$(ls -d "$1"/*/ | head -1)" "$2"; }
+boot_ns() { awk '{printf "%d", $1 * 1e9}' /proc/uptime; }
+
+echo "case 28: the disk fills while p15d runs, guard on: bulk shed, then the spine, then space comes back (F-02) [t+${SECONDS}s]"
+D28=$T/disk28
+mkdir -p "$D28" && mount -t tmpfs -o size=48m tmpfs "$D28"
+dd if=/dev/zero of="$D28/fill1" bs=1M count=20 status=none
+"$B/p15d" --wal-dir "$D28/wal" $NET --wal-space-low-mb 24 --wal-space-reserve-mb 12 --duration 120 --stats-ms 200 \
+    2>"$T/c28.err" &
+pid=$!
+# Each step waits for p15d to log the level it causes (code=wal_space, writer.c space_changed),
+# not for a fixed time: the guard reads free space once per writer loop, and on the VM a loop can
+# come a second late (E-0317). 30 s at most per step, then the case goes on and its checks fail.
+level28() { for _ in $(seq 300); do grep -q "code=wal_space level=$1 " "$T/c28.err" && return 0; sleep 0.1; done
+            echo "  (p15d did not log level $1 within 30 s)"; return 1; }
+if started "$T/c28.err"; then
+    sleep 1
+    dd if=/dev/zero of="$D28/fill2" bs=1M count=8 status=none        # about 20 MiB free: below low
+    level28 shed_bulk
+    dd if=/dev/zero of="$D28/fill3" bs=1M count=10 status=none       # about 10 MiB free: below the reserve
+    level28 shed_all
+    storm 300                                                       # spine records the guard must shed
+    rm -f "$D28/fill1" "$D28/fill2" "$D28/fill3"                    # space comes back
+    level28 ok
+    t_back=$(boot_ns)
+    storm 100                                                       # written again
+fi
+stopwait $pid; rc=$?
+RUN=$D28/wal; inspect >"$T/c28.txt" 2>&1; irc=$?
+read -r lv28 last28 sp28 bk28 ns28 fk28 ex28 <<<"$(spacerec "$D28/wal")"
+tc28=$(treecheck "$D28/wal")
+back28=$(true_after "$D28/wal" "${t_back:-0}")
+echo "  levels $lv28 (1 ok, 2 shed bulk, 3 shed all), last $last28; shed spine $sp28, bulk $bk28; refused batches $ns28; /bin/true after the space came back: $back28"
+check "[ $rc -eq 3 ] && [ $irc -eq 0 ] && grep -q 'END: exit 3, state 1, invariant 1' $T/c28.txt" "exit 3 (DEGRADED), WAL valid in both readers, books closed with the shed records counted (p15d $rc)"
+check "case \"$lv28\" in *2*3*1) true;; *) false;; esac && [ \"$last28\" = 1 ]" "WAL_SPACE records the levels in order: shed bulk, shed all, then ok again ($lv28)"
+check "[ \"\${sp28:-0}\" -gt 0 ] && [ \"\${ns28:-1}\" = 0 ]" "spine records were shed at the reserve ($sp28), and the disk never had to refuse a batch"
+check "[ \"\${back28:-0}\" -ge 100 ]" "after the space came back every exec is written again ($back28 of the last 100)"
+check "[ \"\${fk28:-0}\" -gt 0 ] && [ \"\${ex28:-0}\" -gt 0 ] && [ \$((fk28 + ex28)) -le \"\${sp28:-0}\" ]" "the shed FORKs ($fk28) and EXITs ($ex28) are counted by type, within the spine's shed ($sp28)"
+check "[ \"$tc28\" != INVALID ]" "the reader's process-tree check counts the shed FORKs and EXITs as losses, so it is not INVALID ($tc28)"
+check "grep -q 'code=wal_space level=shed_all' $T/c28.err && grep -q 'disk is low' $T/c28.txt" "the log says so, and END's reason names the low disk"
+umount "$D28"
+
+echo "case 29: the guard off, the disk really full: a refused batch is taken back, the WAL stays valid, p15d goes on (F-02) [t+${SECONDS}s]"
+D29=$T/disk29
+mkdir -p "$D29" && mount -t tmpfs -o size=8m tmpfs "$D29"
+"$B/p15d" --wal-dir "$D29/wal" $NET --wal-space-guard 0 --duration 120 --stats-ms 200 --batch-kb 64 2>"$T/c29.err" &
+pid=$!
+if started "$T/c29.err"; then
+    sleep 0.5
+    dd if=/dev/zero of="$D29/fill" bs=64k count=1000 status=none 2>/dev/null   # fills the disk to the last block
+    storm 600                                                       # batches the disk must refuse
+    sleep 1
+    rm -f "$D29/fill"
+    sleep 1
+    t_back=$(boot_ns)
+    storm 100
+fi
+stopwait $pid; rc=$?
+RUN=$D29/wal; inspect >"$T/c29.txt" 2>&1; irc=$?
+read -r lv29 last29 sp29 bk29 ns29 fk29 ex29 <<<"$(spacerec "$D29/wal")"
+back29=$(true_after "$D29/wal" "${t_back:-0}")
+echo "  refused batches $ns29; shed spine $sp29; /bin/true after the space came back: $back29"
+check "[ $rc -eq 3 ] && [ $irc -eq 0 ] && grep -q 'END: exit 3, state 1, invariant 1' $T/c29.txt" "exit 3 (DEGRADED), not INVALID; the WAL scans whole in both readers; books closed (p15d $rc)"
+check "[ \"\${ns29:-0}\" -gt 0 ] && [ \"\${sp29:-0}\" -gt 0 ]" "the disk refused batches ($ns29) and their spine records are counted shed ($sp29)"
+check "[ \"\${back29:-0}\" -ge 100 ]" "after the space came back p15d writes again ($back29 of the last 100)"
+umount "$D29"
+
+echo "case 30: a flood of one-byte transfers beside a process that opens files and connects: only FLOWs are lost (F-01, ADR-0051 draft) [t+${SECONDS}s]"
+if [ "$NET_OK" = 1 ]; then
+    D30=$(mktemp -d /tmp/p15d-it30-XXXXXX); D30=$(realpath "$D30")
+    # The overflow and the reserve both forced, not left to timing (the VM's first sweep saw a run in
+    # which p15d, at SCHED_FIFO, drained the 64 KiB ring in time: no FLOW lost). The drain pauses
+    # 20 ms after every poll, so the ring (about 680 FLOWs) fills between polls; the writer takes
+    # 100 ms a 64 KiB batch, slower than the drain, so the queue fills and FLOW must leave its reserve.
+    "$B/p15d" --wal-dir "$T/c30" --flow --duration 120 --stats-ms 200 --flow-ring-kb 64 --batch-kb 64 \
+        --test-drain-pause-ms 20 --test-writer-batch-ms 100 2>"$T/c30.err" &
+    pid=$!
+    if started "$T/c30.err"; then
+        dd if=/dev/zero of=/dev/null bs=1 count=4000000 status=none &
+        flood=$!
+        sleep 0.5
+        # the victim: 300 files created and closed, and 30 connects to a listener, during the flood
+        vic=$("$PY" - "$D30" <<'WL'
+import os, socket, sys, time
+d = sys.argv[1]
+srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(64)
+for i in range(300):
+    fd = os.open(f"{d}/v{i}", os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    if i % 10 == 0:
+        c = socket.create_connection(srv.getsockname()); a, _ = srv.accept(); c.close(); a.close()
+    time.sleep(0.005)
+print(os.getpid())
+WL
+)
+        kill "$flood" 2>/dev/null; wait "$flood" 2>/dev/null
+    fi
+    stopwait $pid; rc=$?
+    RUN=$T/c30; inspect >"$T/c30.txt"; irc=$?
+    c30=$(PYTHONPATH=python "$PY" -c "
+import sys; from pathlib import Path; from p15 import wal
+run = wal.read_run(Path(sys.argv[1])); me = int(sys.argv[2] or 0); d = sys.argv[3].encode()
+bulk = list(run.ring_records(1)); dm = list(run.ring_records(2))
+opens = {r.f['fid'] for r in bulk if r.name == 'OPEN' and r.h['tgid'] == me and r.var.get('path', b'').startswith(d + b'/v')}
+closes = sum(1 for r in bulk if r.name == 'CLOSE' and r.f['fid'] in opens)
+conns = sum(1 for r in bulk if r.name == 'NET' and r.h['tgid'] == me and r.f['op'] == 1)
+last = lambda n: [r for r in dm if r.name == n][-1].f
+fs, fl, ns, ring = last('FILE_STATS'), last('FLOW_STATS'), last('NET_STATS'), last('FLOW_RING')
+lost_id = fs['open_lost'] + fs['close_lost'] + fs['backing_lost'] + fs['verdict_lost'] + fs['missing_lost']
+print(len(opens), closes, conns, fl['flow_lost'], lost_id, ns['net_reserve_failed'], ring['deferred'],
+      max(r.f['fill_max'] for r in dm if r.name == 'FLOW_RING'), ring['keep_batches'])" \
+      "$(ls -d "$T"/c30/*/ | head -1)" "${vic:-0}" "$D30")
+    read -r o30 cl30 cn30 fl30 id30 nl30 df30 fm30 kp30 <<<"$c30"
+    echo "  victim ${vic:-?}: OPEN $o30 of 300, CLOSE $cl30, CONNECT $cn30 of 30; FLOW lost $fl30; identity lost $id30, NET lost $nl30; FLOW ring: fill max $fm30 bytes, deferred $df30 polls, keep $kp30 batches"
+    check "[ $rc -eq 3 ] && [ $irc -eq 0 ] && grep -q 'END: exit 3, state 1, invariant 1' $T/c30.txt" "exit 3 (DEGRADED by the lost FLOWs), WAL valid in both readers, books closed (rc $rc)"
+    check "[ \"\${fl30:-0}\" -gt 0 ]" "the flood overflowed FLOW's ring: FLOWs lost and counted ($fl30)"
+    check "[ \"\${id30:-1}\" = 0 ] && [ \"\${nl30:-1}\" = 0 ]" "no identity or NET record was lost: they are on the bulk ring, which the flood does not touch"
+    check "[ \"\${o30:-0}\" = 300 ] && [ \"\${cl30:-0}\" = 300 ] && [ \"\${cn30:-0}\" = 30 ]" "the victim's 300 OPENs, their 300 CLOSEs and its 30 connects are all in the WAL"
+    check "[ \"\${fm30:-0}\" -gt 0 ] && [ \"\${kp30:-0}\" -ge 1 ]" "FLOW_RING says the ring filled ($fm30 bytes at most) and how many batches FLOW leaves free ($kp30)"
+    check "[ \"\${df30:-0}\" -gt 0 ]" "the drain left FLOWs in their ring to keep batches free for the other rings ($df30 polls)"
+    rm -rf "$D30"
+else
+    echo "  SKIP (the flow programs are not loadable here; CI and the VM run it)"
 fi
 
 echo "case 4: a bad flag [t+${SECONDS}s]"
