@@ -1,0 +1,15 @@
+== ruff
+All checks passed!
+== schema
+schema check: 36 records, 5 generated files, 0 problems
+== exits
+allowed  daemon/tests/test_queue.c:114: _exit(1);   /* exit-ok: test deadline, the queue stopped moving (E-0159) */
+exit check: 57 files, 6 marked sites, 0 unmarked calls
+== codemap
+codemap: current (220 files)
+== journals
+2 journals, 0 problems
+== evidence
+ok    docs/evidence/vm/2026-11-15-kit9/SHA256SUMS
+ok    docs/evidence/vm/2026-11-15-one-session/SHA256SUMS
+96 checksum files, 0 failed
